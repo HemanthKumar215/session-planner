@@ -1,124 +1,98 @@
-📚 Session Planner
-A personalized study schedule generator powered by Grok AI, designed to help students optimize their preparation based on Previous Year Questions (PYQs) analysis and textbook content. This application provides a web-based interface (HTML, CSS, JavaScript) to input study parameters and a Python Flask backend that leverages Grok AI to analyze educational materials and generate a tailored study plan.
+# 📚 Session Planner
 
-✨ Features
-Personalized Scheduling: Generate study plans based on subject, desired preparation days, and target score.
+A personalised study schedule generator for Class 12 Biology. It works out which
+topics matter most from past year question papers (PYQs) and the NCERT textbook,
+then builds a day-by-day plan for the number of days you have left and the score
+you are aiming for.
 
-AI-Powered Content Analysis: Utilizes Grok AI to analyze PYQ documents and textbook content to identify high-priority topics.
+## Features
 
-Curriculum Alignment: Integrates with a pre-defined biology curriculum to ensure relevant topic suggestions.
+- **Topic importance from past papers.** Every syllabus topic is scored by how often
+  it shows up in the PYQs (weighted most) and the textbook. With a
+  [Groq](https://console.groq.com) API key, an AI model also reads each paper and
+  rates how heavily each topic is examined.
+- **A complete plan every time.** Exactly one entry per day, topics in syllabus order,
+  revision days near the end and a full mock test on the last day.
+- **Goal-aware coverage.** A 90%+ target covers the whole syllabus. Lower targets focus
+  on the highest-weight topics and list what was left out.
+- **Progress tracking.** Tick topics off as you go. Your plan and progress are saved
+  in the browser, and you can print the plan or save it as a PDF.
+- **Works without an API key.** It falls back to keyword analysis.
+- **Fast after the first run.** Analysis results are cached in `backend/cache/`.
 
-Responsive Frontend: A user-friendly web interface that works across devices.
+## Project structure
 
-📁 Project Structure
-session-planner/  # Your main project directory (e.g., C:\Users\YourUser\sheduler)
-├── frontend/                  # Your HTML, CSS, and JS Frontend
-│   ├── index.html             # Main HTML file for the UI
-│   ├── style.css              # Custom CSS for styling (uses Tailwind CSS CDN)
-│   └── script.js              # JavaScript logic for frontend interactivity
-|
-├── backend/                   # Your Grok AI powered Backend
-│   ├── data/
-│   │   ├── pyqs/              # Folder for Previous Year Question papers (.txt, .pdf)
-│   │   │   └── <your_pyq_files_here>
-│   │   ├── textbooks/         # Folder for textbook content (.txt, .pdf)
-│   │   │   └── <your_textbook_files_here>
-│   │   └── biology_curriculum.json # Biology curriculum topics/keywords
-│   |
-│   ├── models/                # (Optional) Directory for trained ML models or artifacts
-│   ├── app.py                 # Main Flask backend application; handles API, data analysis, Grok AI integration
-│   ├── requirements.txt       # Python dependencies for the backend
-│   ├── utils.py               # (Optional) Utility functions for text processing, etc.
-│   ├── config.py              # (Optional) Configuration settings for the backend
-│   └── .env                   # Environment variables (e.g., Grok API Key - IMPORTANT: excluded from Git)
-|
-├── README.md                  # This README file
-└── .gitignore                 # Specifies files/folders to be ignored by Git
+```
+session-planner/
+├── backend/
+│   ├── app.py              # Flask API + serves the frontend
+│   ├── planner.py          # topic analysis (keywords + Groq) and schedule builder
+│   ├── utils.py            # PDF/text reading helpers
+│   ├── config.py           # settings, read from environment / .env
+│   ├── .env.example        # copy to .env and add your key
+│   ├── requirements.txt
+│   ├── requirements-dev.txt
+│   ├── tests/              # pytest suite
+│   └── data/
+│       ├── biology_curriculum.json
+│       ├── pyqs/           # past papers (.pdf or .txt)
+│       └── textbooks/      # textbook (.pdf or .txt)
+└── frontend/
+    ├── index.html
+    ├── script.js
+    └── style.css
+```
 
-⚙️ Setup and Installation
-Follow these steps to get the Session Planner up and running on your local machine.
+## Setup
 
-1. Prerequisites
-Python 3.8+: Make sure Python is installed.
+You need Python 3.9 or newer.
 
-pip: Python package installer (comes with Python).
-
-Git: For cloning the repository and version control.
-
-Web Browser: To run the frontend.
-
-Grok AI API Key: Obtain one from Groq Cloud.
-
-2. Clone the Repository (If starting from scratch)
-If you haven't already, clone this repository:
-
-git clone https://github.com/your-username/session-planner.git
-cd session-planner # Make sure this is the actual name of your cloned project root folder
-
-Replace your-username and session-planner with your actual GitHub details.
-
-3. Backend Setup
-Navigate to the backend directory:
-
-cd backend
-
-Install Python dependencies:
-
+```bash
+git clone https://github.com/HemanthKumar215/session-planner.git
+cd session-planner/backend
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
 pip install -r requirements.txt
+```
 
-Place your data files:
+### Optional: enable AI analysis
 
-Create data/pyqs and data/textbooks folders inside backend/data/.
+1. Create a key at <https://console.groq.com/keys>.
+2. Copy `backend/.env.example` to `backend/.env` and set `GROQ_API_KEY=` to your key.
 
-Place your .pdf and .txt PYQ files in backend/data/pyqs/.
+`backend/.env` is git-ignored. **Never commit a real key.** If one is ever pushed,
+revoke it in the Groq console straight away, because deleting it in a later commit does
+not remove it from the git history.
 
-Place your .pdf and .txt textbook files in backend/data/textbooks/.
+The default model is `openai/gpt-oss-20b`. Groq retires models regularly, so if requests
+start failing, check <https://console.groq.com/docs/deprecations> and set `GROQ_MODEL`
+in `.env`.
 
-Ensure biology_curriculum.json is in backend/data/.
+## Run
 
-Configure Environment Variables:
-
-Create a file named .env in the backend/ directory (if it doesn't exist).
-
-Add your Grok API key to this file:
-
-GROQ_API_KEY=your_grok_api_key_here
-
-IMPORTANT: Replace your_grok_api_key_here with your actual Grok API key. Keep this file private and never commit it to public repositories.
-
-4. Frontend Setup
-The frontend is built with pure HTML, CSS (Tailwind CDN), and JavaScript. No separate installation steps are required beyond having the files in place.
-
-▶️ How to Run
-Start the Backend Server:
-Open a terminal, navigate to the session-planner/backend/ directory, and run:
-
+```bash
+cd backend
 python app.py
+```
 
-Keep this terminal window open; the Flask server will be running on http://127.0.0.1:5000.
+Then open <http://127.0.0.1:5000>. The first run reads every PDF, which takes about a
+minute for the textbook. The results are cached, so later runs start instantly.
+The cache refreshes by itself when you add, change or remove files in `data/`.
 
-Open the Frontend:
-Open your web browser. Navigate to your session-planner/frontend/ directory in your file explorer and double-click index.html. This will open the application in your browser.
+## Tests
 
-Generate Schedule:
+```bash
+cd backend
+pip install -r requirements-dev.txt
+pytest
+```
 
-In the web interface, select a subject (currently "Biology" is supported).
+## Adding material
 
-Enter the "Number of Days for Preparation".
+Drop more past papers into `backend/data/pyqs/` (PDF or TXT) and restart. Scanned PDFs
+(images with no text layer) need OCR first. The app logs a warning for any file
+it cannot read.
 
-Enter your "Target Score (%)".
+## Tech
 
-Click the "Generate Schedule" button.
-
-The backend will then process your request, use Grok AI to analyze your documents, and generate a personalized study schedule, which will be displayed on the frontend.
-
-🛠️ Technologies Used
-Frontend: HTML, CSS (Tailwind CSS), JavaScript
-
-Backend: Python 3, Flask, Groq AI API
-
-PDF Parsing: PyPDF2
-
-Environment Management: python-dotenv
-
-Version Control: Git, GitHub
+Flask, pypdf, Groq API, plain HTML/JS with Tailwind (CDN).

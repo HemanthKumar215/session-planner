@@ -1,43 +1,77 @@
-/* Custom Styles for Smart Study Planner */
+/* Custom styles for Smart Study Planner (Tailwind handles the rest). */
 
-/* Global styles for the body */
 body {
-    /* Tailwind's bg-gray-900 */
-    background-color: #1a202c;
-    /* Tailwind's text-gray-100 */
-    color: #e2e8f0;
-    /* Font family from Google Fonts */
-    font-family: 'Inter', sans-serif;
-    /* Flexbox for centering content */
+    font-family: 'Inter', system-ui, sans-serif;
     display: flex;
     flex-direction: column;
     align-items: center;
-    min-height: 100vh; /* Ensure it takes at least full viewport height */
-    padding: 1.5rem; /* Equivalent to Tailwind's p-6 */
+    min-height: 100vh;
+    padding: 1.5rem;
 }
 
-/* Custom scrollbar for better aesthetics in dark theme */
-.custom-scrollbar::-webkit-scrollbar {
-    width: 8px; /* Width of the scrollbar */
+.field-label {
+    display: block;
+    margin-bottom: 0.4rem;
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: #d1d5db;
 }
 
-.custom-scrollbar::-webkit-scrollbar-track {
-    background: #333; /* Color of the scrollbar track */
-    border-radius: 10px; /* Rounded corners for the track */
+.field {
+    display: block;
+    width: 100%;
+    padding: 0.55rem 0.75rem;
+    border: 1px solid #4b5563;
+    border-radius: 0.5rem;
+    background: #374151;
+    color: #fff;
+    font-size: 0.95rem;
+    transition: border-color .15s, box-shadow .15s;
 }
+.field:focus { outline: none; border-color: #3b82f6; box-shadow: 0 0 0 3px rgba(59, 130, 246, .35); }
+.field[aria-invalid="true"] { border-color: #f87171; }
 
-.custom-scrollbar::-webkit-scrollbar-thumb {
-    background: #555; /* Color of the scrollbar thumb */
-    border-radius: 10px; /* Rounded corners for the thumb */
+.btn-primary, .btn-secondary {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0.65rem 1.1rem;
+    border-radius: 0.5rem;
+    font-weight: 600;
+    color: #fff;
+    transition: background .15s, opacity .15s;
 }
+.btn-primary { background: linear-gradient(90deg, #2563eb, #4338ca); }
+.btn-primary:hover { background: linear-gradient(90deg, #1d4ed8, #3730a3); }
+.btn-secondary { background: #4b5563; }
+.btn-secondary:hover { background: #374151; }
+.btn-primary:focus-visible, .btn-secondary:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
+button:disabled { opacity: .5; cursor: not-allowed; }
 
-.custom-scrollbar::-webkit-scrollbar-thumb:hover {
-    background: #777; /* Color of the scrollbar thumb on hover */
+/* Schedule items */
+.task { display: flex; gap: 0.6rem; align-items: flex-start; cursor: pointer; color: #d1d5db; }
+.task input { margin-top: 0.2rem; width: 1rem; height: 1rem; accent-color: #6366f1; flex: none; }
+.task input:checked + span { color: #6b7280; text-decoration: line-through; }
+.task .chapter { display: block; font-size: 0.75rem; color: #6b7280; text-decoration: none; }
+
+.dot { display: inline-block; width: .5rem; height: .5rem; border-radius: 9999px; margin-right: .35rem; vertical-align: middle; }
+.dot-high { background: #f87171; }
+.dot-medium { background: #fbbf24; }
+.dot-low { background: #6b7280; }
+
+.badge-study { background: rgba(59, 130, 246, .15); color: #93c5fd; }
+.badge-revision { background: rgba(245, 158, 11, .15); color: #fcd34d; }
+.badge-mock { background: rgba(239, 68, 68, .15); color: #fca5a5; }
+
+.day-card.done { border-color: #4f46e5; opacity: .75; }
+
+/* Print: plain black on white, one clean list */
+@media print {
+    body { background: #fff !important; color: #000 !important; padding: 0; }
+    .no-print { display: none !important; }
+    main { display: block !important; }
+    #output > div, .day-card { background: #fff !important; border-color: #999 !important; color: #000 !important; break-inside: avoid; }
+    .day-title, h2, .task, .task .chapter { color: #000 !important; }
+    #scheduleList { display: block !important; }
+    .day-card { margin-bottom: .75rem; }
 }
-
-/* For Firefox compatibility */
-.custom-scrollbar {
-    scrollbar-width: thin; /* "auto" or "thin" */
-    scrollbar-color: #555 #333; /* thumb color track color */
-}
-

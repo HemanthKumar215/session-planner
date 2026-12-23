@@ -1,34 +1,35 @@
-# scheduler/backend/config.py
+"""Configuration for the Session Planner backend.
+
+Every setting can be overridden with an environment variable (or a line in
+backend/.env, which is git-ignored). Secrets have no defaults on purpose.
+"""
 
 import os
 
+from dotenv import load_dotenv
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+load_dotenv(os.path.join(BASE_DIR, ".env"))
+
+
 class Config:
-    """
-    Configuration settings for the backend application.
-    Sensitive information should ideally be loaded from environment variables.
-    """
-    # Base directory for data files
-    DATA_DIR = os.path.join(os.path.dirname(__file__), 'data')
+    DATA_DIR = os.path.join(BASE_DIR, "data")
+    CURRICULUM_FILE_PATH = os.path.join(DATA_DIR, "biology_curriculum.json")
+    PYQS_DIR = os.path.join(DATA_DIR, "pyqs")
+    TEXTBOOKS_DIR = os.path.join(DATA_DIR, "textbooks")
+    CACHE_DIR = os.path.join(BASE_DIR, "cache")
+    FRONTEND_DIR = os.path.join(os.path.dirname(BASE_DIR), "frontend")
 
-    # Path to the biology curriculum JSON file
-    CURRICULUM_FILE_PATH = os.path.join(DATA_DIR, 'biology_curriculum.json')
+    # Groq. Leave GROQ_API_KEY unset to run with keyword analysis only.
+    GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+    # llama3-8b-8192 (the old default) was shut down by Groq on 2025-08-30.
+    # Check https://console.groq.com/docs/deprecations when changing this.
+    GROQ_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-20b").strip()
+    # How much of each PYQ paper is sent to the model, in characters.
+    # Kept modest so free-tier token-per-minute limits are not hit.
+    AI_MAX_CHARS_PER_DOC = int(os.getenv("AI_MAX_CHARS_PER_DOC", "12000"))
 
-    # Directories for PYQs and Textbooks
-    PYQS_DIR = os.path.join(DATA_DIR, 'pyqs')
-    TEXTBOOKS_DIR = os.path.join(DATA_DIR, 'textbooks')
+    PORT = int(os.getenv("PORT", os.getenv("FLASK_RUN_PORT", "5000")))
+    DEBUG = os.getenv("FLASK_DEBUG", "").lower() in ("1", "true", "yes")
 
-    # Groq API Key (loaded from environment variable for security)
-    # Ensure you set GROQ_API_KEY in your .env file or system environment variables
-    GROQ_API_KEY = os.getenv('GROQ_API_KEY', 'your_default_grok_api_key_if_not_set_in_env')
-
-    # Backend API port
-    FLASK_RUN_PORT = os.getenv('FLASK_RUN_PORT', 5000)
-
-    # Add other configuration variables here as your project grows
-    # For example:
-    # DATABASE_URL = os.getenv('DATABASE_URL', 'sqlite:///scheduler.db')
-    # DEBUG_MODE = os.getenv('DEBUG_MODE', 'True').lower() in ('true', '1', 't')
-
-# You can import this Config class into app.py to access settings:
-# from config import Config
-# api_key = Config.GROQ_API_KEY
+    MAX_DAYS = 365

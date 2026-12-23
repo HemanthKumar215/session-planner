@@ -1,181 +1,262 @@
-document.addEventListener('DOMContentLoaded', () => {
-    // Get references to all necessary DOM elements
-    const subjectSelect = document.getElementById('subject');
-    const preparationDaysInput = document.getElementById('preparationDays');
-    const targetScoreInput = document.getElementById('targetScore');
-    const generateScheduleBtn = document.getElementById('generateScheduleBtn');
-    const resetBtn = document.getElementById('resetBtn');
-    const errorMessageDiv = document.getElementById('errorMessage');
-    const errorText = document.getElementById('errorText');
-    const loadingSpinnerDiv = document.getElementById('loadingSpinner');
-    const scheduleOutputDiv = document.getElementById('scheduleOutput');
-    const scheduleList = document.getElementById('scheduleList');
-    const initialMessage = document.getElementById('initialMessage');
-    const currentYearSpan = document.getElementById('currentYear');
+// Smart Study Planner frontend.
+// The Flask backend serves this page, so API calls are same-origin. If the
+// file is opened straight from disk, fall back to the default local server.
+const API_BASE = location.protocol === 'file:' ? 'http://127.0.0.1:5000' : '';
+const STORAGE_KEY = 'studyPlanner.v2';
 
-    // Set the current year in the footer dynamically
-    currentYearSpan.textContent = new Date().getFullYear();
+const $ = (id) => document.getElementById(id);
+const els = {
+    form: $('planForm'),
+    subject: $('subject'),
+    days: $('preparationDays'),
+    score: $('targetScore'),
+    generateBtn: $('generateBtn'),
+    resetBtn: $('resetBtn'),
+    error: $('errorMessage'),
+    serverStatus: $('serverStatus'),
+    initial: $('initialMessage'),
+    loading: $('loading'),
+    output: $('output'),
+    summary: $('summary'),
+    progressBar: $('progressBar'),
+    progressText: $('progressText'),
+    priorityList: $('priorityList'),
+    optionalBox: $('optionalBox'),
+    optionalCount: $('optionalCount'),
+    optionalList: $('optionalList'),
+    scheduleList: $('scheduleList'),
+    dayTemplate: $('dayTemplate'),
+};
 
-    /**
-     * Toggles the enabled/disabled state of form elements and buttons.
-     * @param {boolean} enabled - True to enable, false to disable.
-     */
-    function setFormEnabled(enabled) {
-        subjectSelect.disabled = !enabled;
-        preparationDaysInput.disabled = !enabled;
-        targetScoreInput.disabled = !enabled;
-        generateScheduleBtn.disabled = !enabled;
-        resetBtn.disabled = !enabled;
+// ---- Saved state: last plan plus ticked items, kept in localStorage ----
 
-        // Add/remove Tailwind opacity and cursor classes for visual feedback
-        if (!enabled) {
-            generateScheduleBtn.classList.add('opacity-50', 'cursor-not-allowed');
-            resetBtn.classList.add('opacity-50', 'cursor-not-allowed');
-        } else {
-            generateScheduleBtn.classList.remove('opacity-50', 'cursor-not-allowed');
-            resetBtn.classList.remove('opacity-50', 'cursor-not-allowed');
-        }
+function loadState() {
+    try {
+        return JSON.parse(localStorage.getItem(STORAGE_KEY)) || null;
+    } catch {
+        return null;
     }
+}
 
-    /**
-     * Displays an error message on the UI.
-     * @param {string} message - The error message to display.
-     */
-    function showErrorMessage(message) {
-        errorText.textContent = message;
-        errorMessageDiv.classList.remove('hidden'); // Make the error div visible
+function saveState(state) {
+    try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+        /* storage full or disabled: the plan still works, just isn't saved */
     }
+}
 
-    /**
-     * Hides the error message from the UI.
-     */
-    function hideErrorMessage() {
-        errorMessageDiv.classList.add('hidden'); // Hide the error div
-        errorText.textContent = ''; // Clear the error text
+let state = loadState(); // { request, plan, done: { "day:index": true } }
+
+// ---- UI helpers ----
+
+function show(which) {
+    for (const key of ['initial', 'loading', 'output']) {
+        els[key].classList.toggle('hidden', key !== which);
+        if (key === 'loading') els.loading.classList.toggle('flex', which === 'loading');
     }
+}
 
-    /**
-     * Shows the loading spinner and disables form interaction.
-     * @param {string} message - Optional message to display under the spinner.
-     */
-    function showLoadingSpinner(message = 'Generating your personalized schedule...') {
-        initialMessage.classList.add('hidden'); // Hide the initial message
-        scheduleOutputDiv.classList.add('hidden'); // Hide any previously displayed schedule
-        loadingSpinnerDiv.classList.remove('hidden'); // Show the loading spinner
-        document.getElementById('loadingMessage').textContent = message; // Set loading message
-        setFormEnabled(false); // Disable form elements during loading
+function setBusy(busy) {
+    for (const el of [els.subject, els.days, els.score, els.generateBtn, els.resetBtn]) {
+        el.disabled = busy;
     }
+}
 
-    /**
-     * Hides the loading spinner and re-enables form interaction.
-     */
-    function hideLoadingSpinner() {
-        loadingSpinnerDiv.classList.add('hidden'); // Hide the loading spinner
-        setFormEnabled(true); // Re-enable form elements
+function showError(message, field) {
+    els.error.textContent = message;
+    els.error.classList.remove('hidden');
+    for (const f of [els.days, els.score]) f.removeAttribute('aria-invalid');
+    if (field) {
+        field.setAttribute('aria-invalid', 'true');
+        field.focus();
     }
+}
 
-    /**
-     * Displays the generated study schedule on the UI.
-     * @param {Array<Object>} schedule - An array of schedule objects, each with 'day' and 'topics'.
-     */
-    function displaySchedule(schedule) {
-        hideLoadingSpinner(); // Hide loading spinner
-        hideErrorMessage();   // Hide any error messages
-        initialMessage.classList.add('hidden'); // Hide initial message
-        scheduleOutputDiv.classList.remove('hidden'); // Show the schedule output div
-        scheduleList.innerHTML = ''; // Clear any previous schedule items
+function hideError() {
+    els.error.classList.add('hidden');
+    els.error.textContent = '';
+    for (const f of [els.days, els.score]) f.removeAttribute('aria-invalid');
+}
 
-        if (schedule && schedule.length > 0) {
-            schedule.forEach(dayPlan => {
-                const listItem = document.createElement('li');
-                listItem.className = 'bg-gray-800 p-4 rounded-lg border border-gray-700'; // Apply Tailwind classes
-                listItem.innerHTML = `
-                    <h3 class="text-lg font-semibold text-blue-400 mb-2">Day ${dayPlan.day}</h3>
-                    <ul class="list-disc list-inside text-gray-300 space-y-1">
-                        ${dayPlan.topics.map(topic => `<li>${topic}</li>`).join('')}
-                    </ul>
-                `;
-                scheduleList.appendChild(listItem); // Add the day's plan to the list
-            });
-        } else {
-            // Display a message if no schedule was generated or it's empty
-            scheduleList.innerHTML = '<li class="text-gray-400 text-center">No schedule generated.</li>';
-        }
-    }
+function el(tag, className, text) {
+    const node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text; // textContent: never innerHTML for API data
+    return node;
+}
 
-    /**
-     * Resets the form inputs and returns the UI to its initial state.
-     */
-    function resetForm() {
-        subjectSelect.value = 'Biology'; // Reset subject to default
-        preparationDaysInput.value = ''; // Clear days input
-        targetScoreInput.value = '';     // Clear score input
-        hideErrorMessage();              // Hide errors
-        hideLoadingSpinner();            // Hide loading spinner
-        scheduleOutputDiv.classList.add('hidden'); // Hide schedule display
-        initialMessage.classList.remove('hidden'); // Show initial prompt
-    }
+const BADGES = {
+    study: ['Study', 'badge-study'],
+    revision: ['Revision', 'badge-revision'],
+    mock: ['Mock test', 'badge-mock'],
+};
 
-    // Event listener for the "Generate Schedule" button click
-    generateScheduleBtn.addEventListener('click', async () => {
-        hideErrorMessage(); // Clear any previous errors
+const SOURCE_TEXT = {
+    ai: (a) => `Topic importance from AI analysis of ${a.papers} past papers (${a.model}).`,
+    'ai-partial': (a) =>
+        `AI analysed some papers (${a.model}); ${a.failedPapers.length} failed and used keyword counts. Generate again later to retry.`,
+    keywords: (a) => `Topic importance from keyword counts in ${a.papers} past papers and the textbook.`,
+};
 
-        // Get current values from input fields
-        const subject = subjectSelect.value;
-        const preparationDays = parseInt(preparationDaysInput.value);
-        const targetScore = parseInt(targetScoreInput.value);
+// ---- Rendering ----
 
-        // Basic client-side validation
-        if (!subject || isNaN(preparationDays) || isNaN(targetScore)) {
-            showErrorMessage('Please fill in all fields.');
-            return; // Stop execution if validation fails
-        }
-        if (preparationDays <= 0) {
-            showErrorMessage('Preparation days must be a positive number.');
-            return;
-        }
-        if (targetScore <= 0 || targetScore > 100) {
-            showErrorMessage('Target score must be between 1 and 100.');
-            return;
-        }
+function renderPlan() {
+    const { plan, request } = state;
+    els.scheduleList.replaceChildren();
 
-        showLoadingSpinner(); // Show loading indicator
+    plan.schedule.forEach((day) => {
+        const card = els.dayTemplate.content.firstElementChild.cloneNode(true);
+        card.querySelector('.day-title').textContent = `Day ${day.day}`;
+        const [label, cls] = BADGES[day.type] || BADGES.study;
+        const badge = card.querySelector('.day-badge');
+        badge.textContent = label;
+        badge.classList.add(cls);
 
-        try {
-            // --- BACKEND INTEGRATION POINT ---
-            // This is where you make the actual API call to your Grok AI powered backend.
-            // Replace the URL with your backend's actual endpoint.
-            const response = await fetch('http://localhost:5000/api/generate-schedule', {
-                method: 'POST',
-                headers: {
-                    'Content-Type': 'application/json',
-                },
-                body: JSON.stringify({
-                    subject,
-                    preparationDays,
-                    targetScore,
-                    // You might include other data here if your backend requires it,
-                    // such as parsed curriculum topics if it doesn't read them directly.
-                }),
-            });
-
-            // Check if the network request was successful (HTTP status 200-299)
-            if (!response.ok) {
-                const errorData = await response.json(); // Attempt to parse error message from backend
-                throw new Error(errorData.message || 'Failed to generate schedule from backend.');
+        const list = card.querySelector('.day-items');
+        const items = day.items || day.topics.map((text) => ({ text }));
+        items.forEach((item, i) => {
+            const key = `${day.day}:${i}`;
+            const li = el('li');
+            const labelEl = el('label', 'task');
+            const box = el('input');
+            box.type = 'checkbox';
+            box.dataset.key = key;
+            box.checked = Boolean(state.done[key]);
+            const text = el('span');
+            if (item.priority) {
+                const dot = el('span', `dot dot-${item.priority}`);
+                dot.title = `${item.priority} priority`;
+                text.append(dot);
             }
-
-            const data = await response.json(); // Parse the JSON response from the backend
-            displaySchedule(data.schedule); // Call function to display the received schedule
-
-        } catch (err) {
-            // Catch and handle any errors during the fetch operation or response parsing
-            console.error('Error generating schedule:', err);
-            hideLoadingSpinner(); // Hide loading spinner even on error
-            showErrorMessage(err.message || 'An unexpected error occurred. Please try again.');
-        }
+            text.append(item.text);
+            if (item.chapter && day.type === 'study') text.append(el('span', 'chapter', item.chapter));
+            labelEl.append(box, text);
+            li.append(labelEl);
+            list.append(li);
+        });
+        els.scheduleList.append(card);
     });
 
-    // Event listener for the "Reset" button click
-    resetBtn.addEventListener('click', resetForm);
+    els.priorityList.replaceChildren(
+        ...plan.priorities.map((p) => el('li', '', `${p.topic} (${p.chapter})`))
+    );
+
+    const optional = plan.optional || [];
+    els.optionalBox.classList.toggle('hidden', optional.length === 0);
+    els.optionalCount.textContent = optional.length;
+    els.optionalList.replaceChildren(...optional.map((t) => el('li', '', `${t.topic} (${t.chapter})`)));
+
+    const describe = SOURCE_TEXT[plan.analysis?.source];
+    els.summary.textContent =
+        `${request.preparationDays} days · target ${request.targetScore}% · ` +
+        (describe ? describe(plan.analysis) : '');
+
+    updateProgress();
+    show('output');
+}
+
+function updateProgress() {
+    const boxes = [...els.scheduleList.querySelectorAll('input[type="checkbox"]')];
+    const done = boxes.filter((b) => b.checked).length;
+    const pct = boxes.length ? Math.round((done / boxes.length) * 100) : 0;
+    els.progressBar.style.width = `${pct}%`;
+    els.progressText.textContent = `${done}/${boxes.length} · ${pct}%`;
+    els.scheduleList.querySelectorAll('.day-card').forEach((card) => {
+        const cardBoxes = [...card.querySelectorAll('input')];
+        card.classList.toggle('done', cardBoxes.length > 0 && cardBoxes.every((b) => b.checked));
+    });
+}
+
+// ---- Actions ----
+
+async function generate(event) {
+    event.preventDefault();
+    hideError();
+
+    const preparationDays = Number(els.days.value);
+    const targetScore = Number(els.score.value);
+    if (!els.days.value || !Number.isInteger(preparationDays) || preparationDays < 1 || preparationDays > 365) {
+        return showError('Days must be a whole number from 1 to 365.', els.days);
+    }
+    if (!els.score.value || !Number.isInteger(targetScore) || targetScore < 1 || targetScore > 100) {
+        return showError('Target score must be a whole number from 1 to 100.', els.score);
+    }
+
+    const request = { subject: els.subject.value, preparationDays, targetScore };
+    show('loading');
+    setBusy(true);
+    try {
+        const response = await fetch(`${API_BASE}/api/generate-schedule`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(request),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.message || `Server error (${response.status}).`);
+
+        state = { request, plan: data, done: {} };
+        saveState(state);
+        renderPlan();
+    } catch (err) {
+        console.error(err);
+        show(state ? 'output' : 'initial');
+        const offline = err instanceof TypeError; // fetch() network failure
+        showError(
+            offline
+                ? 'Cannot reach the backend. Start it with "python app.py" in the backend folder.'
+                : err.message
+        );
+    } finally {
+        setBusy(false);
+    }
+}
+
+function reset() {
+    if (state && Object.keys(state.done).length && !confirm('Clear this schedule and your progress?')) return;
+    els.form.reset();
+    hideError();
+    state = null;
+    localStorage.removeItem(STORAGE_KEY);
+    show('initial');
+}
+
+async function checkServer() {
+    try {
+        const res = await fetch(`${API_BASE}/api/health`);
+        const info = await res.json();
+        els.serverStatus.textContent = info.aiEnabled
+            ? `Backend connected · AI analysis on (${info.model})`
+            : 'Backend connected · AI off (no GROQ_API_KEY), using keyword analysis';
+    } catch {
+        els.serverStatus.textContent = 'Backend not reachable. Start it with "python app.py".';
+    }
+}
+
+// ---- Wire up ----
+
+els.form.addEventListener('submit', generate);
+els.resetBtn.addEventListener('click', reset);
+$('printBtn').addEventListener('click', () => window.print());
+$('clearProgressBtn').addEventListener('click', () => {
+    if (!state) return;
+    state.done = {};
+    saveState(state);
+    renderPlan();
 });
+els.scheduleList.addEventListener('change', (e) => {
+    const key = e.target.dataset?.key;
+    if (!key || !state) return;
+    if (e.target.checked) state.done[key] = true;
+    else delete state.done[key];
+    saveState(state);
+    updateProgress();
+});
+
+$('currentYear').textContent = new Date().getFullYear();
+if (state?.plan?.schedule) {
+    els.days.value = state.request.preparationDays;
+    els.score.value = state.request.targetScore;
+    renderPlan();
+}
+checkServer();
