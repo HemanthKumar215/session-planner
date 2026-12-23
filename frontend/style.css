@@ -64,6 +64,24 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .badge-mock { background: rgba(239, 68, 68, .15); color: #fca5a5; }
 
 .day-card.done { border-color: #4f46e5; opacity: .75; }
+.day-card.past:not(.done) { border-color: #78350f; }
+.day-card.today { border-color: #6366f1; box-shadow: 0 0 0 2px rgba(99, 102, 241, .45); }
+.today-chip { margin-left: .4rem; font-size: .7rem; font-weight: 700; color: #c7d2fe; background: #4338ca; padding: .05rem .45rem; border-radius: 9999px; vertical-align: middle; }
+.task .hours { margin-left: auto; padding-left: .5rem; font-size: .75rem; color: #6b7280; white-space: nowrap; }
+
+/* Chapter self-rating: three pill radios per chapter */
+.rating-row { display: flex; align-items: center; justify-content: space-between; gap: .5rem; }
+.rating-name { min-width: 0; line-height: 1.25; }
+.rating-options { display: flex; flex: none; border: 1px solid #4b5563; border-radius: 9999px; overflow: hidden; }
+.rating-options input { position: absolute; opacity: 0; pointer-events: none; }
+.rating-options label { padding: .15rem .5rem; font-size: .72rem; color: #9ca3af; cursor: pointer; }
+.rating-options label:nth-of-type(n+2) { border-left: 1px solid #4b5563; }
+.rating-options input:checked + label.r-weak { background: rgba(239, 68, 68, .25); color: #fecaca; }
+.rating-options input:checked + label.r-okay { background: #374151; color: #e5e7eb; }
+.rating-options input:checked + label.r-strong { background: rgba(34, 197, 94, .22); color: #bbf7d0; }
+.rating-options input:focus-visible + label { outline: 2px solid #93c5fd; outline-offset: -2px; }
+
+.custom-scrollbar { scrollbar-width: thin; scrollbar-color: #555 transparent; }
 
 /* Print: plain black on white, one clean list */
 @media print {

@@ -11,12 +11,23 @@ you are aiming for.
   it shows up in the PYQs (weighted most) and the textbook. With a
   [Groq](https://console.groq.com) API key, an AI model also reads each paper and
   rates how heavily each topic is examined.
+- **Built around your exam date.** Pick the date and every day of the plan gets a real
+  date, with today highlighted.
+- **Fits your hours.** Each day is filled with about the number of hours you can study.
+  A topic takes 1–2 hours depending on how important it is. Long topics carry over to the
+  next day ("part 1 of 2").
+- **Rate your chapters.** Mark chapters as weak or strong. Weak chapters move up and get
+  more time, and strong ones get less.
+- **Catch up after missed days.** If you fall behind, *Reschedule from today* fits
+  everything you haven't ticked into the days left, and skips the topics you've finished.
 - **A complete plan every time.** Exactly one entry per day, topics in syllabus order,
   revision days near the end and a full mock test on the last day.
-- **Goal-aware coverage.** A 90%+ target covers the whole syllabus. Lower targets focus
-  on the highest-weight topics and list what was left out.
+- **Goal-aware coverage.** A 90%+ target covers the whole syllabus when there is time.
+  Lower targets focus on the highest-weight topics and list what was left out.
 - **Progress tracking.** Tick topics off as you go. Your plan and progress are saved
-  in the browser, and you can print the plan or save it as a PDF.
+  in the browser.
+- **Export.** *Add to calendar* downloads an `.ics` file for Google Calendar, Apple
+  Calendar or Outlook. You can also print the plan or save it as a PDF.
 - **Works without an API key.** It falls back to keyword analysis.
 - **Fast after the first run.** Analysis results are cached in `backend/cache/`.
 

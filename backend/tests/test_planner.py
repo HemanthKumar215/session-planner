@@ -42,8 +42,9 @@ def ranked(topics):
 
 @pytest.mark.parametrize("days", [1, 2, 3, 5, 7, 30, 89, 200, 365])
 @pytest.mark.parametrize("target", [1, 50, 75, 90, 100])
-def test_schedule_has_exactly_the_requested_days(ranked, days, target):
-    plan = build_schedule(ranked, days, target)
+@pytest.mark.parametrize("hours", [0.5, 4, 12])
+def test_schedule_has_exactly_the_requested_days(ranked, days, target, hours):
+    plan = build_schedule(ranked, days, target, hours_per_day=hours)
     schedule = plan["schedule"]
     assert [d["day"] for d in schedule] == list(range(1, days + 1))
     for d in schedule:
@@ -53,8 +54,8 @@ def test_schedule_has_exactly_the_requested_days(ranked, days, target):
 
 def test_high_target_covers_whole_syllabus_when_there_is_time(ranked, topics):
     plan = build_schedule(ranked, 60, 95)
-    studied = {i["text"] for d in plan["schedule"] if d["type"] == "study" for i in d["items"]}
-    assert {t["topic"] for t in topics} <= studied
+    studied = {i["topicId"] for d in plan["schedule"] if d["type"] == "study" for i in d["items"]}
+    assert {t["id"] for t in topics} == studied
     assert plan["optional"] == []
 
 
@@ -66,12 +67,77 @@ def test_low_target_skips_least_important_topics(ranked):
     assert ranked[-1]["topic"] in skipped
 
 
-def test_short_plans_respect_daily_capacity(ranked):
-    plan = build_schedule(ranked, 2, 100)
+def study_items(plan):
+    return [i for d in plan["schedule"] for i in d["items"] if i["kind"] == "topic"]
+
+
+@pytest.mark.parametrize("hours", [1, 2.5, 4, 8])
+def test_study_days_fit_the_daily_hours(ranked, hours):
+    plan = build_schedule(ranked, 10, 100, hours_per_day=hours)
     for d in plan["schedule"]:
-        assert len(d["items"]) <= 4
+        if d["type"] == "study" and len(d["items"]) > 1:
+            assert d["hours"] <= hours * 1.25 + 0.1  # a single long topic may still overrun
     # what does not fit is reported, not silently dropped
-    assert len(plan["optional"]) == len(ranked) - 8
+    assert len({i["topicId"] for i in study_items(plan)}) + len(plan["optional"]) == len(ranked)
+
+
+def test_more_hours_cover_more_topics(ranked):
+    few = build_schedule(ranked, 10, 100, hours_per_day=1)
+    many = build_schedule(ranked, 10, 100, hours_per_day=6)
+    assert len(study_items(many)) > len(study_items(few))
+
+
+def test_spare_days_become_revision(ranked):
+    plan = build_schedule(ranked, 100, 100, hours_per_day=8)
+    types = [d["type"] for d in plan["schedule"]]
+    assert len(types) == 100
+    assert types.count("revision") > 20  # more than the usual fifth
+    assert plan["optional"] == []
+
+
+def _count(plan, chapter):
+    return sum(i["chapter"] == chapter for i in study_items(plan))
+
+
+def test_weak_chapters_move_up_when_time_is_short(ranked):
+    chapter = "Evolution"  # mid-ranked in the fake ranking
+    base = build_schedule(ranked, 6, 60, hours_per_day=8)
+    weak = build_schedule(ranked, 6, 60, hours_per_day=8, ratings={chapter: "weak"})
+    assert _count(weak, chapter) > _count(base, chapter)
+
+
+def test_strong_chapters_move_down_when_time_is_short(ranked):
+    chapter = ranked[0]["chapter"]
+    base = build_schedule(ranked, 6, 60, hours_per_day=8)
+    strong = build_schedule(ranked, 6, 60, hours_per_day=8, ratings={chapter: "strong"})
+    assert _count(strong, chapter) < _count(base, chapter)
+
+
+def test_ratings_change_time_per_topic(ranked):
+    top = ranked[0]
+    def hours(rating):
+        plan = build_schedule(ranked, 90, 100, ratings={top["chapter"]: rating})
+        return next(i["hours"] for i in study_items(plan) if i["topicId"] == top["id"])
+    assert hours("strong") < hours("okay") < hours("weak")
+
+
+def test_completed_topics_are_not_studied_again(ranked):
+    done = {t["id"] for t in ranked[:30]}
+    plan = build_schedule(ranked, 20, 100, completed=done)
+    ids = {i["topicId"] for i in study_items(plan)}
+    assert not ids & done
+    assert not {t["topic"] for t in plan["optional"]} & {t["topic"] for t in ranked[:30]}
+    # but their chapters still get revised
+    revised = {i["chapter"] for d in plan["schedule"] for i in d["items"] if i["kind"] == "revision"}
+    assert ranked[0]["chapter"] in revised
+
+
+@pytest.mark.parametrize("days", [1, 3, 9])
+def test_everything_completed_gives_revision_only(ranked, days):
+    plan = build_schedule(ranked, days, 100, completed={t["id"] for t in ranked})
+    assert len(plan["schedule"]) == days
+    assert all(d["type"] in ("revision", "mock") for d in plan["schedule"])
+    assert all(d["items"] for d in plan["schedule"])
 
 
 def test_last_day_is_a_mock_test_and_revision_comes_before_it(ranked):
@@ -82,11 +148,40 @@ def test_last_day_is_a_mock_test_and_revision_comes_before_it(ranked):
     assert all(t in ("revision", "mock") for t in types[first_revision:])
 
 
-def test_study_days_follow_syllabus_order(ranked, topics):
-    order = {t["topic"]: t["id"] for t in topics}
-    plan = build_schedule(ranked, 40, 100)
-    seen = [order[i["text"]] for d in plan["schedule"] for i in d["items"] if i["text"] in order]
-    assert seen == sorted(seen)
+@pytest.mark.parametrize("hours", [1, 3, 4, 7])
+def test_study_days_follow_syllabus_order(ranked, topics, hours):
+    chapter_order = {c: n for n, c in enumerate(dict.fromkeys(t["chapter"] for t in topics))}
+    id_order = {t["id"]: t["id"] for t in topics}
+    plan = build_schedule(ranked, 60, 100, hours_per_day=hours)
+    items = study_items(plan)
+    chapters_seen = [chapter_order[i["chapter"]] for i in items]
+    assert chapters_seen == sorted(chapters_seen)  # chapters never go backwards
+    # within a chapter a short topic may move up at most a couple of places
+    for a, b in zip(items, items[1:]):
+        if a["chapter"] == b["chapter"]:
+            assert id_order[b["topicId"]] >= id_order[a["topicId"]] - 3
+
+
+def test_short_topics_fill_the_gap_a_long_one_leaves(ranked):
+    # 3 h a day with ~2 h topics: days should hold more than one topic sometimes
+    plan = build_schedule(ranked, 20, 85, hours_per_day=3)
+    study = [d for d in plan["schedule"] if d["type"] == "study"]
+    assert any(len(d["items"]) > 1 for d in study)
+    used = sum(d["hours"] for d in study) / len(study)
+    assert used > 2.4  # most of the 3 hours get used
+
+
+def test_topics_longer_than_a_day_are_split_into_parts(ranked):
+    plan = build_schedule(ranked, 60, 100, hours_per_day=0.5)
+    top = ranked[0]
+    parts = [i for i in study_items(plan) if i["topicId"] == top["id"]]
+    assert len(parts) > 1
+    assert [p["part"] for p in parts] == list(range(1, len(parts) + 1))
+    assert all(p["parts"] == len(parts) for p in parts)
+    assert parts[0]["text"].endswith(f"(part 1 of {len(parts)})")
+    for d in plan["schedule"]:
+        if d["type"] == "study":
+            assert d["hours"] <= 0.5 * 1.1 + 0.1
 
 
 def test_rejects_zero_days(ranked):

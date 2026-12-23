@@ -2,14 +2,20 @@
 // The Flask backend serves this page, so API calls are same-origin. If the
 // file is opened straight from disk, fall back to the default local server.
 const API_BASE = location.protocol === 'file:' ? 'http://127.0.0.1:5000' : '';
-const STORAGE_KEY = 'studyPlanner.v2';
+const STORAGE_KEY = 'studyPlanner.v3';
+const MAX_DAYS = 365;
 
 const $ = (id) => document.getElementById(id);
 const els = {
     form: $('planForm'),
     subject: $('subject'),
-    days: $('preparationDays'),
+    examDate: $('examDate'),
+    examDateHint: $('examDateHint'),
+    hours: $('hoursPerDay'),
     score: $('targetScore'),
+    ratingsBox: $('ratingsBox'),
+    ratingsList: $('ratingsList'),
+    ratingsCount: $('ratingsCount'),
     generateBtn: $('generateBtn'),
     resetBtn: $('resetBtn'),
     error: $('errorMessage'),
@@ -18,6 +24,10 @@ const els = {
     loading: $('loading'),
     output: $('output'),
     summary: $('summary'),
+    analysisNote: $('analysisNote'),
+    catchUpBanner: $('catchUpBanner'),
+    catchUpText: $('catchUpText'),
+    rescheduleBtn: $('rescheduleBtn'),
     progressBar: $('progressBar'),
     progressText: $('progressText'),
     priorityList: $('priorityList'),
@@ -26,9 +36,32 @@ const els = {
     optionalList: $('optionalList'),
     scheduleList: $('scheduleList'),
     dayTemplate: $('dayTemplate'),
+    ratingTemplate: $('ratingTemplate'),
 };
 
-// ---- Saved state: last plan plus ticked items, kept in localStorage ----
+// ---- Dates: plain local "YYYY-MM-DD" strings, never UTC ----
+
+const pad = (n) => String(n).padStart(2, '0');
+const toISO = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const fromISO = (s) => {
+    const [y, m, d] = s.split('-').map(Number);
+    return new Date(y, m - 1, d);
+};
+const todayISO = () => toISO(new Date());
+const addDays = (iso, n) => {
+    const d = fromISO(iso);
+    d.setDate(d.getDate() + n);
+    return toISO(d);
+};
+// Math.round absorbs the 23/25-hour days around daylight-saving changes.
+const daysBetween = (a, b) => Math.round((fromISO(b) - fromISO(a)) / 86400000);
+const formatDate = (iso, opts = { weekday: 'short', day: 'numeric', month: 'short' }) =>
+    fromISO(iso).toLocaleDateString(undefined, opts);
+const formatHours = (h) => `${Number.isInteger(h) ? h : h.toFixed(1)} h`;
+
+// ---- Saved state, kept in localStorage ----
+// { request: {subject, examDate, startDate, hoursPerDay, targetScore, chapterRatings},
+//   plan, done: {key: true}, completedTopicIds: [ids finished in earlier plans] }
 
 function loadState() {
     try {
@@ -38,35 +71,42 @@ function loadState() {
     }
 }
 
-function saveState(state) {
+function saveState() {
     try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        if (state) localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+        else localStorage.removeItem(STORAGE_KEY);
     } catch {
         /* storage full or disabled: the plan still works, just isn't saved */
     }
 }
 
-let state = loadState(); // { request, plan, done: { "day:index": true } }
+let state = loadState();
+let chapters = []; // from /api/health
+
+// Each piece of a topic has its own tick; other items are keyed by date.
+const itemKey = (day, item, i) =>
+    item.kind === 'topic'
+        ? `topic:${item.topicId}:${item.part || 1}/${item.parts || 1}`
+        : `${day.date}|${i}|${item.text}`;
 
 // ---- UI helpers ----
 
 function show(which) {
     for (const key of ['initial', 'loading', 'output']) {
         els[key].classList.toggle('hidden', key !== which);
-        if (key === 'loading') els.loading.classList.toggle('flex', which === 'loading');
     }
+    els.loading.classList.toggle('flex', which === 'loading');
 }
 
 function setBusy(busy) {
-    for (const el of [els.subject, els.days, els.score, els.generateBtn, els.resetBtn]) {
-        el.disabled = busy;
-    }
+    for (const el of els.form.querySelectorAll('input, select, button')) el.disabled = busy;
+    els.rescheduleBtn.disabled = busy;
 }
 
 function showError(message, field) {
     els.error.textContent = message;
     els.error.classList.remove('hidden');
-    for (const f of [els.days, els.score]) f.removeAttribute('aria-invalid');
+    for (const f of [els.examDate, els.hours, els.score]) f.removeAttribute('aria-invalid');
     if (field) {
         field.setAttribute('aria-invalid', 'true');
         field.focus();
@@ -76,7 +116,7 @@ function showError(message, field) {
 function hideError() {
     els.error.classList.add('hidden');
     els.error.textContent = '';
-    for (const f of [els.days, els.score]) f.removeAttribute('aria-invalid');
+    for (const f of [els.examDate, els.hours, els.score]) f.removeAttribute('aria-invalid');
 }
 
 function el(tag, className, text) {
@@ -99,30 +139,101 @@ const SOURCE_TEXT = {
     keywords: (a) => `Topic importance from keyword counts in ${a.papers} past papers and the textbook.`,
 };
 
-// ---- Rendering ----
+// ---- Exam date field ----
 
-function renderPlan() {
+function setDateLimits() {
+    els.examDate.min = addDays(todayISO(), 1);
+    els.examDate.max = addDays(todayISO(), MAX_DAYS);
+}
+
+function updateDateHint() {
+    const value = els.examDate.value;
+    if (!value) {
+        els.examDateHint.textContent = 'Your plan runs from today until the day before the exam.';
+        return;
+    }
+    const days = daysBetween(todayISO(), value);
+    els.examDateHint.textContent =
+        days < 1
+            ? 'Pick a date after today.'
+            : `${days} day${days === 1 ? '' : 's'} to prepare, ${formatDate(todayISO())} to ${formatDate(addDays(value, -1))}.`;
+}
+
+// ---- Chapter ratings ----
+
+function renderRatings(saved = {}) {
+    els.ratingsList.replaceChildren();
+    chapters.forEach((chapter, n) => {
+        const row = els.ratingTemplate.content.firstElementChild.cloneNode(true);
+        row.querySelector('.rating-name').textContent = chapter;
+        const group = row.querySelector('.rating-options');
+        group.setAttribute('aria-label', chapter);
+        for (const rating of ['weak', 'okay', 'strong']) {
+            const id = `rate-${n}-${rating}`;
+            const input = el('input');
+            Object.assign(input, { type: 'radio', name: `rate-${n}`, id, value: rating });
+            input.dataset.chapter = chapter;
+            input.checked = (saved[chapter] || 'okay') === rating;
+            const label = el('label', `r-${rating}`, rating[0].toUpperCase() + rating.slice(1));
+            label.htmlFor = id;
+            group.append(input, label);
+        }
+        els.ratingsList.append(row);
+    });
+    els.ratingsBox.classList.toggle('hidden', chapters.length === 0);
+    updateRatingsCount();
+}
+
+function readRatings() {
+    const ratings = {};
+    for (const input of els.ratingsList.querySelectorAll('input:checked')) {
+        if (input.value !== 'okay') ratings[input.dataset.chapter] = input.value;
+    }
+    return ratings;
+}
+
+function updateRatingsCount() {
+    const n = Object.keys(readRatings()).length;
+    els.ratingsCount.textContent = n ? `· ${n} rated` : '';
+}
+
+// ---- Rendering the plan ----
+
+function dayDate(day) {
+    return addDays(state.request.startDate, day.day - 1);
+}
+
+function renderPlan({ scrollToToday = false } = {}) {
     const { plan, request } = state;
+    const today = todayISO();
     els.scheduleList.replaceChildren();
 
     plan.schedule.forEach((day) => {
+        day.date = dayDate(day);
         const card = els.dayTemplate.content.firstElementChild.cloneNode(true);
-        card.querySelector('.day-title').textContent = `Day ${day.day}`;
+        const title = card.querySelector('.day-title');
+        title.textContent = `Day ${day.day}`;
+        if (day.date === today) {
+            card.classList.add('today');
+            title.append(el('span', 'today-chip', 'Today'));
+        } else if (day.date < today) {
+            card.classList.add('past');
+        }
+        card.querySelector('.day-date').textContent = formatDate(day.date);
+        card.querySelector('.day-hours').textContent = day.hours ? `≈ ${formatHours(day.hours)}` : '';
         const [label, cls] = BADGES[day.type] || BADGES.study;
         const badge = card.querySelector('.day-badge');
         badge.textContent = label;
         badge.classList.add(cls);
 
         const list = card.querySelector('.day-items');
-        const items = day.items || day.topics.map((text) => ({ text }));
-        items.forEach((item, i) => {
-            const key = `${day.day}:${i}`;
+        day.items.forEach((item, i) => {
             const li = el('li');
             const labelEl = el('label', 'task');
             const box = el('input');
             box.type = 'checkbox';
-            box.dataset.key = key;
-            box.checked = Boolean(state.done[key]);
+            box.dataset.key = itemKey(day, item, i);
+            box.checked = Boolean(state.done[box.dataset.key]);
             const text = el('span');
             if (item.priority) {
                 const dot = el('span', `dot dot-${item.priority}`);
@@ -132,6 +243,7 @@ function renderPlan() {
             text.append(item.text);
             if (item.chapter && day.type === 'study') text.append(el('span', 'chapter', item.chapter));
             labelEl.append(box, text);
+            if (item.hours && day.type === 'study') labelEl.append(el('span', 'hours', formatHours(item.hours)));
             li.append(labelEl);
             list.append(li);
         });
@@ -141,19 +253,59 @@ function renderPlan() {
     els.priorityList.replaceChildren(
         ...plan.priorities.map((p) => el('li', '', `${p.topic} (${p.chapter})`))
     );
-
     const optional = plan.optional || [];
     els.optionalBox.classList.toggle('hidden', optional.length === 0);
     els.optionalCount.textContent = optional.length;
     els.optionalList.replaceChildren(...optional.map((t) => el('li', '', `${t.topic} (${t.chapter})`)));
 
+    const doneBefore = state.completedTopicIds.length;
+    els.summary.textContent = [
+        `Exam ${formatDate(request.examDate, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })}`,
+        `${plan.schedule.length} days`,
+        `${formatHours(plan.hoursPerDay ?? request.hoursPerDay)} a day`,
+        `target ${request.targetScore}%`,
+        doneBefore ? `${doneBefore} topics already done` : null,
+    ]
+        .filter(Boolean)
+        .join(' · ');
     const describe = SOURCE_TEXT[plan.analysis?.source];
-    els.summary.textContent =
-        `${request.preparationDays} days · target ${request.targetScore}% · ` +
-        (describe ? describe(plan.analysis) : '');
+    els.analysisNote.textContent = describe ? describe(plan.analysis) : '';
 
     updateProgress();
     show('output');
+    if (scrollToToday) {
+        const todayCard = els.scheduleList.querySelector('.day-card.today');
+        if (todayCard && todayCard !== els.scheduleList.firstElementChild) {
+            todayCard.scrollIntoView({ block: 'center' });
+        }
+    }
+}
+
+function unfinishedPastItems() {
+    const today = todayISO();
+    let count = 0;
+    for (const card of els.scheduleList.querySelectorAll('.day-card.past')) {
+        count += card.querySelectorAll('input[type="checkbox"]:not(:checked)').length;
+    }
+    return { count, startedBeforeToday: state.request.startDate < today };
+}
+
+function updateCatchUp() {
+    const today = todayISO();
+    const examPassed = state.request.examDate <= today;
+    const { count, startedBeforeToday } = unfinishedPastItems();
+    let message = '';
+    if (examPassed) {
+        message = 'Your exam date has passed. Pick a new date to make a new plan.';
+    } else if (count > 0) {
+        message = `You have ${count} unfinished item${count === 1 ? '' : 's'} from earlier days. Reschedule to fit what's left into the days before your exam.`;
+    } else if (startedBeforeToday) {
+        message = 'All caught up. You can re-plan from today if your hours or chapter ratings have changed.';
+    }
+    els.catchUpText.textContent = message;
+    els.catchUpBanner.classList.toggle('hidden', !message);
+    els.rescheduleBtn.classList.toggle('hidden', examPassed);
+    els.rescheduleBtn.textContent = count > 0 ? 'Reschedule from today' : 'Re-plan from today';
 }
 
 function updateProgress() {
@@ -166,41 +318,31 @@ function updateProgress() {
         const cardBoxes = [...card.querySelectorAll('input')];
         card.classList.toggle('done', cardBoxes.length > 0 && cardBoxes.every((b) => b.checked));
     });
+    updateCatchUp();
 }
 
-// ---- Actions ----
+// ---- Talking to the backend ----
 
-async function generate(event) {
-    event.preventDefault();
-    hideError();
-
-    const preparationDays = Number(els.days.value);
-    const targetScore = Number(els.score.value);
-    if (!els.days.value || !Number.isInteger(preparationDays) || preparationDays < 1 || preparationDays > 365) {
-        return showError('Days must be a whole number from 1 to 365.', els.days);
-    }
-    if (!els.score.value || !Number.isInteger(targetScore) || targetScore < 1 || targetScore > 100) {
-        return showError('Target score must be a whole number from 1 to 100.', els.score);
-    }
-
-    const request = { subject: els.subject.value, preparationDays, targetScore };
+async function requestPlan(request, completedTopicIds) {
     show('loading');
     setBusy(true);
     try {
         const response = await fetch(`${API_BASE}/api/generate-schedule`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(request),
+            body: JSON.stringify({ ...request, completedTopicIds }),
         });
         const data = await response.json().catch(() => ({}));
         if (!response.ok) throw new Error(data.message || `Server error (${response.status}).`);
 
-        state = { request, plan: data, done: {} };
-        saveState(state);
+        state = { request, plan: data, done: {}, completedTopicIds };
+        saveState();
         renderPlan();
+        els.output.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } catch (err) {
         console.error(err);
-        show(state ? 'output' : 'initial');
+        if (state) renderPlan();
+        else show('initial');
         const offline = err instanceof TypeError; // fetch() network failure
         showError(
             offline
@@ -212,19 +354,178 @@ async function generate(event) {
     }
 }
 
+/**
+ * Topic ids finished so far: earlier plans, plus topics in this plan with
+ * every part ticked. A half-done topic is planned again in full.
+ */
+function finishedTopicIds() {
+    const ids = new Set(state?.completedTopicIds || []);
+    const tally = {}; // topicId -> [parts, ticked]
+    for (const day of state?.plan?.schedule || []) {
+        day.items.forEach((item, i) => {
+            if (item.kind !== 'topic') return;
+            const t = (tally[item.topicId] ||= [0, 0]);
+            t[0] += 1;
+            if (state.done[itemKey(day, item, i)]) t[1] += 1;
+        });
+    }
+    for (const [id, [parts, ticked]] of Object.entries(tally)) {
+        if (parts === ticked) ids.add(Number(id));
+    }
+    return [...ids].sort((a, b) => a - b);
+}
+
+function readForm() {
+    const examDate = els.examDate.value;
+    const days = examDate ? daysBetween(todayISO(), examDate) : NaN;
+    if (!examDate || !(days >= 1)) return { error: 'Pick an exam date after today.', field: els.examDate };
+    if (days > MAX_DAYS) return { error: `Pick an exam date within ${MAX_DAYS} days.`, field: els.examDate };
+
+    const hoursPerDay = Number(els.hours.value);
+    if (!els.hours.value || !(hoursPerDay >= 0.5 && hoursPerDay <= 16)) {
+        return { error: 'Hours a day must be between 0.5 and 16.', field: els.hours };
+    }
+    const targetScore = Number(els.score.value);
+    if (!els.score.value || !Number.isInteger(targetScore) || targetScore < 1 || targetScore > 100) {
+        return { error: 'Target score must be a whole number from 1 to 100.', field: els.score };
+    }
+    return {
+        request: {
+            subject: els.subject.value,
+            examDate,
+            startDate: todayISO(),
+            preparationDays: days,
+            hoursPerDay,
+            targetScore,
+            chapterRatings: readRatings(),
+        },
+    };
+}
+
+async function generate(event) {
+    event.preventDefault();
+    hideError();
+    const { request, error, field } = readForm();
+    if (error) return showError(error, field);
+
+    let completed = [];
+    const finished = finishedTopicIds();
+    if (finished.length) {
+        completed = confirm(
+            `Keep the ${finished.length} topic${finished.length === 1 ? '' : 's'} you've finished out of the new plan?\n\nOK = keep them as done. Cancel = start from scratch.`
+        )
+            ? finished
+            : [];
+    }
+    await requestPlan(request, completed);
+}
+
+async function reschedule() {
+    if (!state) return;
+    hideError();
+    const today = todayISO();
+    const days = daysBetween(today, state.request.examDate);
+    if (days < 1) return showError('Your exam date has passed. Pick a new date.', els.examDate);
+    const request = {
+        ...state.request,
+        startDate: today,
+        preparationDays: days,
+        hoursPerDay: Number(els.hours.value) || state.request.hoursPerDay,
+        chapterRatings: readRatings(),
+    };
+    await requestPlan(request, finishedTopicIds());
+}
+
+// ---- Calendar export (.ics) ----
+
+function icsEscape(text) {
+    return String(text).replace(/\\/g, '\\\\').replace(/;/g, '\\;').replace(/,/g, '\\,').replace(/\r?\n/g, '\\n');
+}
+
+/** Fold lines to 75 bytes, as the iCalendar format (RFC 5545) requires. */
+function icsFold(line) {
+    const enc = new TextEncoder();
+    const parts = [];
+    let current = '';
+    let bytes = 0;
+    for (const ch of line) {
+        const size = enc.encode(ch).length;
+        if (bytes + size > (parts.length ? 74 : 75)) {
+            parts.push(current);
+            current = '';
+            bytes = 0;
+        }
+        current += ch;
+        bytes += size;
+    }
+    parts.push(current);
+    return parts.join('\r\n ');
+}
+
+function buildIcs() {
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+    const lines = [
+        'BEGIN:VCALENDAR',
+        'VERSION:2.0',
+        'PRODID:-//Session Planner//Study Schedule//EN',
+        'CALSCALE:GREGORIAN',
+        'METHOD:PUBLISH',
+        'X-WR-CALNAME:Study plan',
+    ];
+    for (const day of state.plan.schedule) {
+        const date = dayDate(day);
+        const [label] = BADGES[day.type] || BADGES.study;
+        const hours = day.hours ? ` (${formatHours(day.hours)})` : '';
+        const description = day.items
+            .map((i) => `- ${i.text}${i.chapter && day.type === 'study' ? ` [${i.chapter}]` : ''}`)
+            .join('\n');
+        lines.push(
+            'BEGIN:VEVENT',
+            `UID:${state.request.startDate}-day${day.day}@session-planner`,
+            `DTSTAMP:${stamp}`,
+            `DTSTART;VALUE=DATE:${date.replace(/-/g, '')}`,
+            `DTEND;VALUE=DATE:${addDays(date, 1).replace(/-/g, '')}`,
+            `SUMMARY:${icsEscape(`Day ${day.day}: ${label}${hours}`)}`,
+            `DESCRIPTION:${icsEscape(description)}`,
+            'TRANSP:TRANSPARENT',
+            'END:VEVENT'
+        );
+    }
+    lines.push('END:VCALENDAR');
+    return lines.map(icsFold).join('\r\n') + '\r\n';
+}
+
+function downloadIcs() {
+    if (!state) return;
+    const blob = new Blob([buildIcs()], { type: 'text/calendar;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const link = el('a');
+    link.href = url;
+    link.download = `study-plan-${state.request.examDate}.ics`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---- Other actions ----
+
 function reset() {
     if (state && Object.keys(state.done).length && !confirm('Clear this schedule and your progress?')) return;
     els.form.reset();
+    renderRatings();
     hideError();
+    updateDateHint();
     state = null;
-    localStorage.removeItem(STORAGE_KEY);
+    saveState();
     show('initial');
 }
 
 async function checkServer() {
     try {
-        const res = await fetch(`${API_BASE}/api/health`);
-        const info = await res.json();
+        const info = await (await fetch(`${API_BASE}/api/health`)).json();
+        chapters = info.chapters || [];
+        renderRatings(state?.request?.chapterRatings);
         els.serverStatus.textContent = info.aiEnabled
             ? `Backend connected · AI analysis on (${info.model})`
             : 'Backend connected · AI off (no GROQ_API_KEY), using keyword analysis';
@@ -237,11 +538,15 @@ async function checkServer() {
 
 els.form.addEventListener('submit', generate);
 els.resetBtn.addEventListener('click', reset);
+els.examDate.addEventListener('input', updateDateHint);
+els.ratingsList.addEventListener('change', updateRatingsCount);
+els.rescheduleBtn.addEventListener('click', reschedule);
+$('icsBtn').addEventListener('click', downloadIcs);
 $('printBtn').addEventListener('click', () => window.print());
 $('clearProgressBtn').addEventListener('click', () => {
     if (!state) return;
     state.done = {};
-    saveState(state);
+    saveState();
     renderPlan();
 });
 els.scheduleList.addEventListener('change', (e) => {
@@ -249,14 +554,17 @@ els.scheduleList.addEventListener('change', (e) => {
     if (!key || !state) return;
     if (e.target.checked) state.done[key] = true;
     else delete state.done[key];
-    saveState(state);
+    saveState();
     updateProgress();
 });
 
 $('currentYear').textContent = new Date().getFullYear();
+setDateLimits();
 if (state?.plan?.schedule) {
-    els.days.value = state.request.preparationDays;
+    els.examDate.value = state.request.examDate;
+    els.hours.value = state.request.hoursPerDay;
     els.score.value = state.request.targetScore;
-    renderPlan();
+    renderPlan({ scrollToToday: true });
 }
+updateDateHint();
 checkServer();

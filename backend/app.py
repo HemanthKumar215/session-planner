@@ -10,7 +10,7 @@ from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 
 from config import Config
-from planner import TopicAnalyzer, build_schedule
+from planner import DEFAULT_HOURS_PER_DAY, RATINGS, TopicAnalyzer, build_schedule
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logging.getLogger("pypdf").setLevel(logging.ERROR)  # noisy about odd PDF fonts
@@ -46,6 +46,48 @@ def _as_int(value, name, low, high):
     return number
 
 
+def _as_hours(value):
+    if value is None or value == "":
+        return DEFAULT_HOURS_PER_DAY
+    try:
+        if isinstance(value, bool):
+            raise ValueError
+        hours = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError("Hours per day must be a number.") from None
+    if not 0.5 <= hours <= 16:
+        raise ValueError("Hours per day must be between 0.5 and 16.")
+    return round(hours * 2) / 2  # half-hour steps
+
+
+def _as_ratings(value, chapters):
+    if value in (None, ""):
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("chapterRatings must be an object of chapter: rating.")
+    ratings = {}
+    for chapter, rating in value.items():
+        if chapter not in chapters:
+            raise ValueError(f"Unknown chapter: {chapter}")
+        if rating not in RATINGS:
+            raise ValueError(f"Rating must be one of: {', '.join(RATINGS)}.")
+        ratings[chapter] = rating
+    return ratings
+
+
+def _as_topic_ids(value, valid_ids):
+    if value in (None, ""):
+        return set()
+    if not isinstance(value, list) or len(value) > len(valid_ids):
+        raise ValueError("completedTopicIds must be a list of topic ids.")
+    ids = set()
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int) or item not in valid_ids:
+            raise ValueError("completedTopicIds contains an unknown topic id.")
+        ids.add(item)
+    return ids
+
+
 def create_app(config=Config, analyzer=None):
     app = Flask(__name__, static_folder=None)
     # The page is served by this app, so CORS only matters if you open
@@ -72,6 +114,9 @@ def create_app(config=Config, analyzer=None):
             model=config.GROQ_MODEL if analyzer.ai_enabled else None,
             subjects=sorted(s.title() for s in SUPPORTED_SUBJECTS),
             topics=len(analyzer.topics),
+            chapters=list(dict.fromkeys(t["chapter"] for t in analyzer.topics)),
+            ratings=list(RATINGS),
+            maxDays=config.MAX_DAYS,
         )
 
     @app.post("/api/generate-schedule")
@@ -86,6 +131,12 @@ def create_app(config=Config, analyzer=None):
         try:
             days = _as_int(data.get("preparationDays"), "Preparation days", 1, config.MAX_DAYS)
             target = _as_int(data.get("targetScore"), "Target score", 1, 100)
+            hours = _as_hours(data.get("hoursPerDay"))
+            chapters = {t["chapter"] for t in analyzer.topics}
+            ratings = _as_ratings(data.get("chapterRatings"), chapters)
+            completed = _as_topic_ids(
+                data.get("completedTopicIds"), {t["id"] for t in analyzer.topics}
+            )
         except ValueError as exc:
             return jsonify(message=str(exc)), 400
 
@@ -95,7 +146,7 @@ def create_app(config=Config, analyzer=None):
             log.exception("Topic analysis failed")
             return jsonify(message="Could not analyse the study material. See the server log."), 500
 
-        plan = build_schedule(ranked, days, target)
+        plan = build_schedule(ranked, days, target, hours, ratings, completed)
         top = [
             {"topic": t["topic"], "chapter": t["chapter"], "score": t["score"]}
             for t in ranked[:10]
@@ -105,6 +156,8 @@ def create_app(config=Config, analyzer=None):
             optional=plan["optional"],
             priorities=top,
             analysis=info,
+            hoursPerDay=hours,
+            completedTopics=len(completed),
         )
 
     return app

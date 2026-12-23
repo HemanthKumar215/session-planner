@@ -24,7 +24,12 @@ log = logging.getLogger(__name__)
 
 PROMPT_VERSION = "2"
 KEYWORD_VERSION = "1"
-MAX_TOPICS_PER_DAY = 4
+DEFAULT_HOURS_PER_DAY = 4.0
+
+# Self-rating per chapter: how it changes priority and the time a topic gets.
+RATING_PRIORITY = {"strong": 0.5, "okay": 1.0, "weak": 1.5}
+RATING_HOURS = {"strong": 0.6, "okay": 1.0, "weak": 1.4}
+RATINGS = tuple(RATING_PRIORITY)
 
 # --------------------------------------------------------------------------
 # Curriculum
@@ -350,125 +355,195 @@ def _priority_labels(ranked):
     return labels
 
 
-def _split_days(sessions, days):
-    """Split sessions, in order, into `days` groups of roughly equal effort."""
-    groups = []
-    i = 0
-    for d in range(days):
-        days_left = days - d
-        remaining = sessions[i:]
-        target = sum(s["effort"] for s in remaining) / days_left
-        group, effort = [], 0.0
-        # leave at least one session for each day still to come
-        while i < len(sessions) - (days_left - 1):
-            nxt = sessions[i]["effort"]
-            if group and effort + nxt / 2 > target:
-                break
-            group.append(sessions[i])
-            effort += nxt
-            i += 1
-        groups.append(group)
-    return groups
+LOOKAHEAD = 3  # how far ahead (same chapter only) to look for a topic that fits
+MIN_PIECE_HOURS = 0.25  # never leave a sliver smaller than this for another day
 
 
-def build_schedule(ranked, days, target_score):
+def _pack_days(sessions, hours_per_day):
+    """Fill days in order, each with about `hours_per_day` of study.
+
+    Each day first takes whole topics that fit, possibly a short one from a
+    few places ahead in the same chapter. If a useful gap is left, the next
+    topic is started and finished the next day ("part 1 of 2"). Topics longer
+    than a day are spread over several days the same way. Chapters stay in
+    syllabus order.
+    """
+    min_gap = max(0.5, min(0.75, hours_per_day / 4))
+    queue = [dict(s) for s in sessions]
+    days = []
+    while queue:
+        day, used = [], 0.0
+        while queue:
+            gap = hours_per_day - used
+            chapter = queue[0]["chapter"]
+            fits = next(
+                (
+                    k
+                    for k in range(min(LOOKAHEAD, len(queue)))
+                    if queue[k]["chapter"] == chapter and queue[k]["hours"] <= gap * 1.1
+                ),
+                None,
+            )
+            if fits is not None:
+                used += queue[fits]["hours"]
+                day.append(queue.pop(fits))
+                continue
+            if gap >= min_gap or not day:
+                head = queue[0]
+                if head["hours"] - gap < MIN_PIECE_HOURS:
+                    day.append(queue.pop(0))  # small overrun beats a tiny leftover
+                else:
+                    day.append(dict(head, hours=gap))
+                    head["hours"] -= gap
+            break
+        days.append(day)
+
+    # Number the pieces of each topic: "(part 1 of 3)".
+    pieces = {}
+    for day in days:
+        for item in day:
+            pieces.setdefault(item["topicId"], []).append(item)
+    for items in pieces.values():
+        for n, item in enumerate(items, start=1):
+            item["part"], item["parts"] = n, len(items)
+            item["hours"] = round(item["hours"], 1)
+            if len(items) > 1:
+                item["text"] = f"{item['text']} (part {n} of {len(items)})"
+    return days
+
+
+def _item(text, kind, hours, chapter=None, priority=None, topic_id=None):
+    return {
+        "text": text,
+        "kind": kind,  # topic | revision | mock
+        "hours": round(hours, 1),
+        "chapter": chapter,
+        "priority": priority,
+        "topicId": topic_id,
+        "part": 1,
+        "parts": 1,
+    }
+
+
+def build_schedule(
+    ranked,
+    days,
+    target_score,
+    hours_per_day=DEFAULT_HOURS_PER_DAY,
+    ratings=None,
+    completed=None,
+):
     """Make a day-by-day plan.
 
+    ranked         topics with exam-importance `score`, most important first
+    hours_per_day  study time per day; a topic takes 1-2 hours by importance
+    ratings        {chapter: "strong" | "okay" | "weak"}: weak chapters move up
+                   and get more time, strong ones move down and get less
+    completed      topic ids already studied (used when rescheduling); they
+                   are not studied again, but their chapters are still revised
+
     - Coverage grows with the target score: topics are taken in order of
-      importance until they cover enough of the total weight. 90%+ means
-      everything. Whatever does not fit is returned as `optional`.
+      priority until they cover enough of the total weight (90%+ means
+      everything) or the study time runs out. The rest is `optional`.
     - About a fifth of the days at the end are revision, with a full mock
-      test on the last day when there are 5 or more days.
+      test on the last day when there are 5 or more days. If the topics need
+      fewer days than that leaves, the spare days become extra revision.
     - Study days follow syllabus order, so related topics stay together.
     """
     if days < 1:
         raise ValueError("days must be at least 1")
-    labels = _priority_labels(ranked)
+    if hours_per_day <= 0:
+        raise ValueError("hours_per_day must be positive")
+    ratings = ratings or {}
+    completed = set(completed or ())
 
-    revision_days = 0 if days <= 2 else max(1, round(days * 0.2))
-    mock_day = days >= 5
-    study_days = days - revision_days
+    def rating(t):
+        return ratings.get(t["chapter"], "okay")
+
+    by_priority = sorted(
+        (dict(t, adj=t["score"] * RATING_PRIORITY[rating(t)]) for t in ranked),
+        key=lambda t: t["adj"],
+        reverse=True,
+    )
+    labels = _priority_labels(by_priority)
+
+    def topic_hours(t):
+        return (1 + t["score"] / 5) * RATING_HOURS[rating(t)]
+
+    base_revision = 0 if days <= 2 else max(1, round(days * 0.2))
+    max_study_days = days - base_revision
+    capacity = max_study_days * hours_per_day
 
     # 1. Choose topics
-    weights = [t["score"] + 0.5 for t in ranked]  # floor so 0-score topics count
-    total = sum(weights) or 1
+    weight = {t["id"]: t["adj"] + 0.5 for t in by_priority}  # floor so 0-score topics count
+    total = sum(weight.values()) or 1
     coverage = 1.0 if target_score >= 90 else min(1.0, target_score / 100 + 0.15)
-    selected, share = [], 0.0
-    for t, w in zip(ranked, weights):
-        if share >= coverage:
+    share = sum(weight[i] for i in completed if i in weight) / total
+    selected, used = [], 0.0
+    for t in by_priority:
+        if t["id"] in completed:
+            continue
+        if share >= coverage or max_study_days == 0:
+            break
+        h = topic_hours(t)
+        if selected and used + h > capacity:
             break
         selected.append(t)
-        share += w / total
-    capacity = study_days * MAX_TOPICS_PER_DAY
-    selected = selected[:capacity]
+        used += h
+        share += weight[t["id"]] / total
+    def make_sessions(chosen_topics):
+        # unrounded hours: the packer splits and rounds them
+        return [
+            dict(_item(t["topic"], "topic", 0, t["chapter"], labels[t["id"]], t["id"]), hours=topic_hours(t))
+            for t in sorted(chosen_topics, key=lambda t: t["id"])
+        ]
+
+    # 2. Study days, in syllabus order. If they need more days than there
+    # are, drop the lowest-priority topic until they fit.
+    groups = _pack_days(make_sessions(selected), hours_per_day)
+    while len(groups) > max_study_days and selected:
+        selected.pop()  # selected is in priority order
+        groups = _pack_days(make_sessions(selected), hours_per_day)
+    study_days = len(groups)
+
     chosen = {t["id"] for t in selected}
-    optional = [t for t in ranked if t["id"] not in chosen]
+    optional = [t for t in by_priority if t["id"] not in chosen and t["id"] not in completed]
+    revision_days = days - study_days
+    mock_day = days >= 5 and revision_days > 0
+    schedule = [{"type": "study", "items": g} for g in groups]
 
-    # 2. Study sessions, in syllabus order
-    by_syllabus = sorted(selected, key=lambda t: t["id"])
-    sessions = [
-        {
-            "text": t["topic"],
-            "chapter": t["chapter"],
-            "priority": labels[t["id"]],
-            "effort": 1 + t["score"] / 5,
-            "id": t["id"],
-        }
-        for t in by_syllabus
-    ]
-    # Spare days go to extra practice on the most important topics.
-    extra_round = 0
-    while len(sessions) < study_days and selected:
-        for t in selected:  # selected is in importance order
-            if len(sessions) >= study_days:
-                break
-            label = "Solve PYQs on" if extra_round == 0 else "Deep revision of"
-            practice = {
-                "text": f"{label} {t['topic']}",
-                "chapter": t["chapter"],
-                "priority": labels[t["id"]],
-                "effort": 1.0,
-                "id": t["id"],
-            }
-            # place it right after the last session for that topic
-            pos = max(i for i, s in enumerate(sessions) if s["id"] == t["id"]) + 1
-            sessions.insert(pos, practice)
-        extra_round += 1
-
-    schedule = []
-    for group in _split_days(sessions, study_days):
-        items = [{k: s[k] for k in ("text", "chapter", "priority")} for s in group]
-        if not items:
-            items = [{"text": "Catch-up and self-test", "chapter": None, "priority": None}]
-        schedule.append({"type": "study", "items": items})
-
-    # 3. Revision days: chapters, most important first
-    chapter_score = {}
-    for t in selected:
-        chapter_score[t["chapter"]] = chapter_score.get(t["chapter"], 0) + t["score"]
-    chapters = sorted(chapter_score, key=chapter_score.get, reverse=True)
+    # 3. Revision days: chapters studied (now or before), most important first
+    chapter_weight = {}
+    for t in by_priority:
+        if t["id"] in chosen or t["id"] in completed:
+            chapter_weight[t["chapter"]] = chapter_weight.get(t["chapter"], 0) + t["adj"] + 0.5
+    chapters = sorted(chapter_weight, key=chapter_weight.get, reverse=True)
     plain_revision = revision_days - (1 if mock_day else 0)
-    if plain_revision > 0 and chapters:
+    if plain_revision > 0:
+        if not chapters:  # nothing studied yet and no time to study: revise the top chapters
+            chapters = list(dict.fromkeys(t["chapter"] for t in by_priority))
         per_day = math.ceil(len(chapters) / plain_revision)
         for d in range(plain_revision):
-            picked = [chapters[(d * per_day + k) % len(chapters)] for k in range(per_day)]
-            picked = list(dict.fromkeys(picked))
-            verb = "Revise" if d * per_day < len(chapters) else "Solve PYQs:"
-            items = [{"text": f"{verb} {c}", "chapter": c, "priority": None} for c in picked]
+            start = d * per_day
+            picked = list(dict.fromkeys(chapters[(start + k) % len(chapters)] for k in range(per_day)))
+            verb = "Revise" if (start // len(chapters)) % 2 == 0 else "Solve PYQs on"
+            hours = hours_per_day / len(picked)
+            items = [_item(f"{verb} {c}", "revision", hours, c) for c in picked]
             schedule.append({"type": "revision", "items": items})
     if mock_day:
         schedule.append(
             {
                 "type": "mock",
                 "items": [
-                    {"text": "Full mock test: one timed past paper", "chapter": None, "priority": None},
-                    {"text": "Review mistakes and weak topics", "chapter": None, "priority": None},
+                    _item("Full mock test: one timed past paper", "mock", 3.0),
+                    _item("Review mistakes and weak topics", "mock", max(0.5, hours_per_day - 3)),
                 ],
             }
         )
 
     for n, day in enumerate(schedule, start=1):
         day["day"] = n
+        day["hours"] = round(sum(i["hours"] for i in day["items"]), 1)
         day["topics"] = [i["text"] for i in day["items"]]  # simple form, as before
 
     return {
