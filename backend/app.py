@@ -11,6 +11,7 @@ from flask_cors import CORS
 
 from config import Config
 from planner import DEFAULT_HOURS_PER_DAY, RATINGS, TopicAnalyzer, build_schedule
+from quiz import generate_quiz
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
 logging.getLogger("pypdf").setLevel(logging.ERROR)  # noisy about odd PDF fonts
@@ -148,7 +149,13 @@ def create_app(config=Config, analyzer=None):
 
         plan = build_schedule(ranked, days, target, hours, ratings, completed)
         top = [
-            {"topic": t["topic"], "chapter": t["chapter"], "score": t["score"]}
+            {
+                "id": t["id"],
+                "topic": t["topic"],
+                "chapter": t["chapter"],
+                "score": t["score"],
+                "asked": t.get("asked"),
+            }
             for t in ranked[:10]
         ]
         return jsonify(
@@ -159,6 +166,72 @@ def create_app(config=Config, analyzer=None):
             hoursPerDay=hours,
             completedTopics=len(completed),
         )
+
+    def _past_questions(topic_ids, limit=None):
+        """Past questions on any of the topics; ones mainly about them first."""
+        ids = set(topic_ids)
+        matches = [q for q in analyzer.question_bank()["questions"] if ids & set(q["topics"])]
+        matches.sort(key=lambda q: (q["topics"][0] not in ids, q["paper"], q["number"]))
+        return matches[:limit] if limit else matches
+
+    @app.get("/api/topics/<int:topic_id>/questions")
+    def topic_questions(topic_id):
+        topic = next((t for t in analyzer.topics if t["id"] == topic_id), None)
+        if topic is None:
+            return jsonify(message="Unknown topic."), 404
+        names = {t["id"]: t["topic"] for t in analyzer.topics}
+        questions = [
+            {
+                "paper": q["paper"],
+                "number": q["number"],
+                "text": q["text"],
+                "alsoAbout": [names[i] for i in q["topics"] if i != topic_id],
+            }
+            for q in _past_questions([topic_id])
+        ]
+        return jsonify(
+            topic=topic["topic"],
+            chapter=topic["chapter"],
+            papers=len({q["paper"] for q in questions}),
+            totalPapers=len(analyzer.question_bank()["papers"]),
+            questions=questions,
+        )
+
+    @app.post("/api/quiz")
+    def quiz():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify(message="Send a JSON body."), 400
+        try:
+            ids = _as_topic_ids(data.get("topicIds"), {t["id"] for t in analyzer.topics})
+            count = _as_int(data.get("count", 5), "Question count", 1, 10)
+        except ValueError as exc:
+            return jsonify(message=str(exc)), 400
+        if not ids or len(ids) > 8:
+            return jsonify(message="Pick between 1 and 8 topics."), 400
+
+        topics = [t for t in analyzer.topics if t["id"] in ids]
+        past = _past_questions(ids, limit=8)
+        past_out = [{"paper": q["paper"], "number": q["number"], "text": q["text"]} for q in past]
+
+        if not analyzer.ai_enabled:
+            return jsonify(
+                mode="past",
+                notice="AI quizzes need a GROQ_API_KEY. Here are past exam questions on these topics instead.",
+                pastQuestions=past_out,
+            )
+        try:
+            questions = generate_quiz(
+                analyzer.client, config.GROQ_MODEL, topics, [q["text"] for q in past], count
+            )
+        except Exception as exc:  # network, rate limit, unusable reply
+            log.warning("Quiz generation failed: %s", exc)
+            return jsonify(
+                mode="past",
+                notice="Couldn't make an AI quiz just now. Here are past exam questions instead.",
+                pastQuestions=past_out,
+            )
+        return jsonify(mode="ai", model=config.GROQ_MODEL, questions=questions, pastQuestions=past_out)
 
     return app
 

@@ -105,7 +105,7 @@
                     </div>
                     <details class="mt-4 text-sm">
                         <summary class="cursor-pointer text-gray-300 font-medium">Most important topics in past papers</summary>
-                        <ol id="priorityList" class="mt-3 space-y-1 list-decimal list-inside text-gray-400"></ol>
+                        <ol id="priorityList" class="mt-3 space-y-2 text-gray-400"></ol>
                     </details>
                     <details id="optionalBox" class="mt-2 text-sm hidden">
                         <summary class="cursor-pointer text-gray-300 font-medium">Left out for this target and time (<span id="optionalCount"></span>)</summary>
@@ -135,8 +135,21 @@
                 </div>
             </div>
             <ul class="day-items space-y-2"></ul>
+            <button type="button" class="quiz-btn no-print hidden">Quiz me on today's topics</button>
         </li>
     </template>
+
+    <!-- One panel for past questions and quizzes -->
+    <dialog id="panel" class="panel" aria-labelledby="panelTitle">
+        <div class="flex items-start justify-between gap-4 border-b border-gray-700 px-5 py-4">
+            <div class="min-w-0">
+                <h2 id="panelTitle" class="text-lg font-bold text-white leading-snug"></h2>
+                <p id="panelSubtitle" class="text-sm text-gray-400 mt-0.5"></p>
+            </div>
+            <button id="panelClose" type="button" class="btn-secondary text-sm shrink-0" aria-label="Close">Close</button>
+        </div>
+        <div id="panelBody" class="panel-body px-5 py-4 custom-scrollbar"></div>
+    </dialog>
 
     <template id="ratingTemplate">
         <div class="rating-row">

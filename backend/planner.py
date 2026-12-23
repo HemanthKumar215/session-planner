@@ -1,11 +1,14 @@
 """Topic analysis and schedule building.
 
-Two signals decide how important each curriculum topic is:
+Three signals decide how important each curriculum topic is:
 
-1. Keyword frequency in the PYQ papers and the textbook (always available).
-2. A Groq model's relevance score per PYQ paper (only when GROQ_API_KEY is set).
+1. Past questions: each PYQ paper is split into questions, and each question
+   is matched to its topics (questions.py). A topic asked in every paper
+   ranks high. This is what the "asked in 4 of 5 papers" line shows.
+2. Keyword frequency in the PYQ papers and the textbook.
+3. A Groq model's relevance score per PYQ paper (only when GROQ_API_KEY is set).
 
-Both are cached under backend/cache/ so the slow parts (extracting the
+All of them are cached under backend/cache/ so the slow parts (extracting the
 textbook PDF, calling the API) run once, not on every request. The schedule
 itself is built deterministically from the scores, so it always has exactly
 the requested number of days and only uses real curriculum topics.
@@ -17,13 +20,15 @@ import math
 import os
 import re
 import threading
+from collections import defaultdict
 
-from utils import fingerprint, list_documents, load_documents
+from questions import QUESTIONS_VERSION, build_question_bank, topic_stats
+from utils import fingerprint, list_documents, read_document
 
 log = logging.getLogger(__name__)
 
 PROMPT_VERSION = "2"
-KEYWORD_VERSION = "1"
+KEYWORD_VERSION = "2"
 DEFAULT_HOURS_PER_DAY = 4.0
 
 # Self-rating per chapter: how it changes priority and the time a topic gets.
@@ -36,15 +41,44 @@ RATINGS = tuple(RATING_PRIORITY)
 # --------------------------------------------------------------------------
 
 
+def _same_name(name):
+    return name.replace("\u2019", "'").strip().lower()
+
+
 def load_curriculum(path, subject="biology"):
-    """Return a flat list of topics: {id, chapter, topic}, in syllabus order."""
+    """Return a flat list of topics: {id, chapter, topic, keywords}, in syllabus order.
+
+    Extra search terms come from topic_keywords.json next to the curriculum
+    file, when it exists.
+    """
     with open(path, "r", encoding="utf-8") as f:
         chapters = json.load(f).get(subject, {})
+    extra = {}
+    kw_path = keywords_path(path)
+    if os.path.exists(kw_path):
+        with open(kw_path, "r", encoding="utf-8") as f:
+            extra = {_same_name(k): v for k, v in json.load(f).get(subject, {}).items()}
     topics = []
     for chapter, subtopics in chapters.items():
         for name in subtopics:
-            topics.append({"id": len(topics) + 1, "chapter": chapter, "topic": name})
+            topics.append(
+                {
+                    "id": len(topics) + 1,
+                    "chapter": chapter,
+                    "topic": name,
+                    "keywords": list(extra.get(_same_name(name), [])),
+                }
+            )
     return topics
+
+
+def keywords_path(curriculum_path):
+    return os.path.join(os.path.dirname(curriculum_path), "topic_keywords.json")
+
+
+def search_terms(topic):
+    """Everything that counts as a mention of a topic: its name parts and keywords."""
+    return list(dict.fromkeys(topic_terms(topic["topic"]) + topic.get("keywords", [])))
 
 
 # --------------------------------------------------------------------------
@@ -142,7 +176,7 @@ def keyword_scores(topics, pyq_texts, book_texts):
     pyq, book = _Corpus(pyq_texts), _Corpus(book_texts)
     raw_pyq, raw_book = {}, {}
     for t in topics:
-        terms = topic_terms(t["topic"])
+        terms = search_terms(t)
         norm = math.sqrt(len(terms)) or 1  # topics with many terms get no head start
         # log dampens very common words such as "DNA"
         raw_pyq[t["id"]] = sum(math.log1p(pyq.count(term)) for term in terms) / norm
@@ -237,29 +271,79 @@ def _write_json(path, data):
     os.replace(tmp, path)
 
 
+def question_scores(stats, n_papers):
+    """Score each topic 0..5 from how many past papers ask about it, and how often.
+
+    Being asked in every paper matters more than many questions in one.
+    """
+    if not stats or not n_papers:
+        return defaultdict(float)
+    max_q = max(s["questions"] for s in stats.values()) or 1
+    scores = defaultdict(float)
+    for tid, s in stats.items():
+        scores[tid] = 5 * (0.6 * s["papers"] / n_papers + 0.4 * s["questions"] / max_q)
+    return scores
+
+
 class TopicAnalyzer:
     def __init__(self, config, groq_client=None):
         self.config = config
         self.client = groq_client
         self.topics = load_curriculum(config.CURRICULUM_FILE_PATH)
         self._lock = threading.Lock()
-        self._texts = None  # {path: text}, loaded on first cache miss
+        self._texts = {}  # {path: (mtime, text)}, read on first cache miss
 
     @property
     def ai_enabled(self):
         return self.client is not None
 
     def _documents(self):
-        if self._texts is None:
-            self._texts = {}
-            self._texts.update(load_documents(self.config.PYQS_DIR))
-            self._texts.update(load_documents(self.config.TEXTBOOKS_DIR))
-        return self._texts
+        """{path: text} for every readable file; re-reads files that changed."""
+        docs = {}
+        for path in list_documents(self.config.PYQS_DIR) + list_documents(self.config.TEXTBOOKS_DIR):
+            mtime = os.path.getmtime(path)
+            cached = self._texts.get(path)
+            if cached is None or cached[0] != mtime:
+                log.info("Reading %s", os.path.basename(path))
+                text = read_document(path)
+                if not text.strip():
+                    log.warning(
+                        "No text in %s (scanned image PDFs need OCR first)", os.path.basename(path)
+                    )
+                self._texts[path] = cached = (mtime, text)
+            if cached[1].strip():
+                docs[path] = cached[1]
+        return docs
+
+    def _curriculum_files(self):
+        files = [self.config.CURRICULUM_FILE_PATH]
+        kw = keywords_path(self.config.CURRICULUM_FILE_PATH)
+        if os.path.exists(kw):
+            files.append(kw)
+        return files
+
+    def _question_bank(self, pyq_paths):
+        cache_path = os.path.join(self.config.CACHE_DIR, "questions.json")
+        key = fingerprint(pyq_paths + self._curriculum_files(), QUESTIONS_VERSION)
+        cached = _read_json(cache_path)
+        if cached.get("key") == key:
+            return cached["bank"]
+        docs = self._documents()
+        bank = build_question_bank(
+            {p: docs[p] for p in pyq_paths if p in docs}, self.topics, search_terms
+        )
+        _write_json(cache_path, {"key": key, "bank": bank})
+        return bank
+
+    def question_bank(self):
+        """All past-paper questions, each tagged with the topic ids it covers."""
+        with self._lock:
+            return self._question_bank(list_documents(self.config.PYQS_DIR))
 
     def _keyword_scores(self, pyq_paths, book_paths):
         cache_path = os.path.join(self.config.CACHE_DIR, "keyword_scores.json")
         key = fingerprint(
-            pyq_paths + book_paths + [self.config.CURRICULUM_FILE_PATH], KEYWORD_VERSION
+            pyq_paths + book_paths + self._curriculum_files(), KEYWORD_VERSION
         )
         cached = _read_json(cache_path)
         if cached.get("key") == key:
@@ -322,15 +406,29 @@ class TopicAnalyzer:
             ai, failed = (None, [])
             if self.ai_enabled and pyq_paths:
                 ai, failed = self._ai_scores(pyq_paths)
+            stats = topic_stats(self._question_bank(pyq_paths))
 
+        asked = question_scores(stats, len(pyq_paths))
         if ai:
-            combined = {tid: 0.7 * ai[tid] + 0.3 * kw.get(tid, 0) for tid in ai}
+            combined = {
+                t["id"]: 0.6 * ai[t["id"]] + 0.25 * asked[t["id"]] + 0.15 * kw.get(t["id"], 0)
+                for t in self.topics
+            }
             source = "ai" if not failed else "ai-partial"
         else:
-            combined = kw
+            combined = {
+                t["id"]: 0.65 * asked[t["id"]] + 0.35 * kw.get(t["id"], 0) for t in self.topics
+            }
             source = "keywords"
 
-        ranked = [dict(t, score=round(combined.get(t["id"], 0), 2)) for t in self.topics]
+        ranked = [
+            dict(
+                t,
+                score=round(combined.get(t["id"], 0), 2),
+                asked=stats.get(t["id"], {"questions": 0, "papers": 0}),
+            )
+            for t in self.topics
+        ]
         # Ties keep syllabus order, because sorted() is stable.
         ranked.sort(key=lambda t: t["score"], reverse=True)
         info = {
@@ -494,7 +592,11 @@ def build_schedule(
     def make_sessions(chosen_topics):
         # unrounded hours: the packer splits and rounds them
         return [
-            dict(_item(t["topic"], "topic", 0, t["chapter"], labels[t["id"]], t["id"]), hours=topic_hours(t))
+            dict(
+                _item(t["topic"], "topic", 0, t["chapter"], labels[t["id"]], t["id"]),
+                hours=topic_hours(t),
+                asked=t.get("asked"),  # {"questions", "papers"} in past papers
+            )
             for t in sorted(chosen_topics, key=lambda t: t["id"])
         ]
 

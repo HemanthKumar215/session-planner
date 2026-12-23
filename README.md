@@ -7,10 +7,17 @@ you are aiming for.
 
 ## Features
 
-- **Topic importance from past papers.** Every syllabus topic is scored by how often
-  it shows up in the PYQs (weighted most) and the textbook. With a
+- **Topic importance from past papers.** Each PYQ paper is split into its questions,
+  and each question is matched to its syllabus topics. A topic asked in every paper
+  ranks highest. Keyword counts in the papers and textbook also count. With a
   [Groq](https://console.groq.com) API key, an AI model also reads each paper and
   rates how heavily each topic is examined.
+- **See the past questions.** Every topic shows how often it was asked, for example
+  "📄 4/5 papers · 5 Qs". Click it to read those exact questions with their paper and
+  question number.
+- **Quiz yourself.** Each study day has a *Quiz me* button that writes 5
+  multiple-choice questions on that day's topics (needs a Groq key) and shows the
+  answers with explanations. Without a key it shows that day's past questions.
 - **Built around your exam date.** Pick the date and every day of the plan gets a real
   date, with today highlighted.
 - **Fits your hours.** Each day is filled with about the number of hours you can study.
@@ -37,7 +44,9 @@ you are aiming for.
 session-planner/
 ├── backend/
 │   ├── app.py              # Flask API + serves the frontend
-│   ├── planner.py          # topic analysis (keywords + Groq) and schedule builder
+│   ├── planner.py          # topic analysis (past questions, keywords, Groq) and schedule builder
+│   ├── questions.py        # splits PYQ papers into questions, matches them to topics
+│   ├── quiz.py             # AI multiple-choice quizzes
 │   ├── utils.py            # PDF/text reading helpers
 │   ├── config.py           # settings, read from environment / .env
 │   ├── .env.example        # copy to .env and add your key
@@ -46,6 +55,7 @@ session-planner/
 │   ├── tests/              # pytest suite
 │   └── data/
 │       ├── biology_curriculum.json
+│       ├── topic_keywords.json   # extra search terms per topic
 │       ├── pyqs/           # past papers (.pdf or .txt)
 │       └── textbooks/      # textbook (.pdf or .txt)
 └── frontend/
@@ -103,6 +113,11 @@ pytest
 Drop more past papers into `backend/data/pyqs/` (PDF or TXT) and restart. Scanned PDFs
 (images with no text layer) need OCR first. The app logs a warning for any file
 it cannot read.
+
+Questions are matched to topics through the topic names plus the terms in
+`backend/data/topic_keywords.json`. If a question lands on the wrong topic, or on none,
+add the telling word to that topic's list. Lower-case terms match any case, and
+ALL-CAPS terms (acronyms like `IVF`) match exactly.
 
 ## Tech
 

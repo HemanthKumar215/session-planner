@@ -37,6 +37,10 @@ const els = {
     scheduleList: $('scheduleList'),
     dayTemplate: $('dayTemplate'),
     ratingTemplate: $('ratingTemplate'),
+    panel: $('panel'),
+    panelTitle: $('panelTitle'),
+    panelSubtitle: $('panelSubtitle'),
+    panelBody: $('panelBody'),
 };
 
 // ---- Dates: plain local "YYYY-MM-DD" strings, never UTC ----
@@ -133,10 +137,10 @@ const BADGES = {
 };
 
 const SOURCE_TEXT = {
-    ai: (a) => `Topic importance from AI analysis of ${a.papers} past papers (${a.model}).`,
+    ai: (a) => `Topic importance from AI analysis of ${a.papers} past papers (${a.model}) and how often each topic is asked.`,
     'ai-partial': (a) =>
         `AI analysed some papers (${a.model}); ${a.failedPapers.length} failed and used keyword counts. Generate again later to retry.`,
-    keywords: (a) => `Topic importance from keyword counts in ${a.papers} past papers and the textbook.`,
+    keywords: (a) => `Topic importance from ${a.papers} past papers: how often each topic is asked, plus keyword counts in the papers and textbook.`,
 };
 
 // ---- Exam date field ----
@@ -245,13 +249,32 @@ function renderPlan({ scrollToToday = false } = {}) {
             labelEl.append(box, text);
             if (item.hours && day.type === 'study') labelEl.append(el('span', 'hours', formatHours(item.hours)));
             li.append(labelEl);
+            if (item.kind === 'topic' && (item.part || 1) === 1 && item.asked) {
+                li.append(askedChip(item.topicId, item.asked, plan.analysis?.papers));
+            }
             list.append(li);
         });
+
+        const topicIds = [...new Set(day.items.filter((i) => i.kind === 'topic').map((i) => i.topicId))];
+        if (day.type === 'study' && topicIds.length) {
+            const quizBtn = card.querySelector('.quiz-btn');
+            quizBtn.classList.remove('hidden');
+            quizBtn.addEventListener('click', () => openQuiz(topicIds, day));
+        }
         els.scheduleList.append(card);
     });
 
     els.priorityList.replaceChildren(
-        ...plan.priorities.map((p) => el('li', '', `${p.topic} (${p.chapter})`))
+        ...plan.priorities.map((p, n) => {
+            const li = el('li');
+            const link = el('button', 'priority-link', `${n + 1}. ${p.topic}`);
+            link.type = 'button';
+            if (p.id) link.addEventListener('click', () => openTopicQuestions(p.id));
+            else link.disabled = true; // plan saved before past questions existed
+            const meta = p.asked ? `${p.chapter} · ${askedText(p.asked, plan.analysis?.papers)}` : p.chapter;
+            li.append(link, el('span', 'priority-meta', meta));
+            return li;
+        })
     );
     const optional = plan.optional || [];
     els.optionalBox.classList.toggle('hidden', optional.length === 0);
@@ -319,6 +342,133 @@ function updateProgress() {
         card.classList.toggle('done', cardBoxes.length > 0 && cardBoxes.every((b) => b.checked));
     });
     updateCatchUp();
+}
+
+// ---- Past questions and quizzes ----
+
+function askedText(asked, totalPapers) {
+    if (!asked || !asked.questions) return 'not asked in these past papers';
+    const of = totalPapers ? ` of ${totalPapers}` : '';
+    return `asked in ${asked.papers}${of} paper${asked.papers === 1 ? '' : 's'} · ${asked.questions} question${asked.questions === 1 ? '' : 's'}`;
+}
+
+function askedChip(topicId, asked, totalPapers) {
+    if (!asked.questions) return el('p', 'asked-none', 'Not in these past papers');
+    const papers = totalPapers ? `${asked.papers}/${totalPapers}` : asked.papers;
+    const chip = el('button', 'asked-chip', `📄 ${papers} papers · ${asked.questions} Q${asked.questions === 1 ? '' : 's'}`);
+    chip.setAttribute('aria-label', `Past questions: ${askedText(asked, totalPapers)}`);
+    chip.type = 'button';
+    chip.title = 'Show the past exam questions on this topic';
+    chip.addEventListener('click', () => openTopicQuestions(topicId));
+    return chip;
+}
+
+let panelToken = 0; // ignore replies to a panel the user has since replaced
+
+function openPanel(title, subtitle) {
+    panelToken += 1;
+    els.panelTitle.textContent = title;
+    els.panelSubtitle.textContent = subtitle;
+    els.panelBody.replaceChildren(el('p', 'text-gray-400', 'Loading…'));
+    if (!els.panel.open) els.panel.showModal();
+    els.panelBody.scrollTop = 0;
+    return panelToken;
+}
+
+async function getJson(url, options) {
+    const res = await fetch(`${API_BASE}${url}`, options);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.message || `Server error (${res.status}).`);
+    return data;
+}
+
+function pyqCard(q, extra) {
+    const card = el('article', 'pyq');
+    card.append(el('p', 'pyq-meta', `${q.paper} · Question ${q.number}`), el('p', 'pyq-text', q.text));
+    if (extra) card.append(el('p', 'pyq-also', extra));
+    return card;
+}
+
+async function openTopicQuestions(topicId) {
+    const token = openPanel('Past exam questions', '');
+    try {
+        const data = await getJson(`/api/topics/${topicId}/questions`);
+        if (token !== panelToken) return;
+        els.panelTitle.textContent = data.topic;
+        els.panelSubtitle.textContent =
+            `${data.chapter} · asked in ${data.papers} of ${data.totalPapers} papers, ` +
+            `${data.questions.length} question${data.questions.length === 1 ? '' : 's'}`;
+        els.panelBody.replaceChildren(
+            ...(data.questions.length
+                ? data.questions.map((q) =>
+                      pyqCard(q, q.alsoAbout.length ? `Also about: ${q.alsoAbout.join(', ')}` : '')
+                  )
+                : [el('p', 'text-gray-400', 'No questions on this topic in the past papers loaded.')])
+        );
+    } catch (err) {
+        if (token === panelToken) els.panelBody.replaceChildren(el('p', 'notice', err.message));
+    }
+}
+
+async function openQuiz(topicIds, day) {
+    const token = openPanel(`Day ${day.day} quiz`, 'Writing questions on today\'s topics…');
+    try {
+        const data = await getJson('/api/quiz', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ topicIds, count: 5 }),
+        });
+        if (token !== panelToken) return;
+        if (data.mode === 'ai') {
+            els.panelSubtitle.textContent = `${data.questions.length} questions written by AI (${data.model}). Check anything surprising against your textbook.`;
+            renderQuiz(data.questions);
+        } else {
+            els.panelSubtitle.textContent = 'Past exam questions on today\'s topics';
+            const body = [el('p', 'notice', data.notice)];
+            body.push(
+                ...(data.pastQuestions.length
+                    ? data.pastQuestions.map((q) => pyqCard(q))
+                    : [el('p', 'text-gray-400', 'No past questions on these topics.')])
+            );
+            els.panelBody.replaceChildren(...body);
+        }
+    } catch (err) {
+        if (token === panelToken) els.panelBody.replaceChildren(el('p', 'notice', err.message));
+    }
+}
+
+function renderQuiz(questions) {
+    let answered = 0;
+    let correct = 0;
+    const score = el('p', 'quiz-score mb-4', `0 / ${questions.length} answered`);
+    const updateScore = () => {
+        score.textContent =
+            answered === questions.length
+                ? `Done: ${correct} / ${questions.length} correct`
+                : `${correct} correct · ${answered} / ${questions.length} answered`;
+    };
+
+    const cards = questions.map((q, n) => {
+        const card = el('section', 'quiz-q');
+        card.append(el('h3', '', `${n + 1}. ${q.question}`));
+        const buttons = q.options.map((option, i) => {
+            const b = el('button', 'quiz-option', `${'ABCD'[i]}. ${option}`);
+            b.type = 'button';
+            b.addEventListener('click', () => {
+                buttons.forEach((x) => (x.disabled = true));
+                buttons[q.answer].classList.add('correct');
+                if (i !== q.answer) b.classList.add('wrong');
+                else correct += 1;
+                answered += 1;
+                updateScore();
+                if (q.explanation) card.append(el('p', 'quiz-explain', q.explanation));
+            });
+            return b;
+        });
+        card.append(...buttons);
+        return card;
+    });
+    els.panelBody.replaceChildren(score, ...cards);
 }
 
 // ---- Talking to the backend ----
@@ -542,6 +692,10 @@ els.examDate.addEventListener('input', updateDateHint);
 els.ratingsList.addEventListener('change', updateRatingsCount);
 els.rescheduleBtn.addEventListener('click', reschedule);
 $('icsBtn').addEventListener('click', downloadIcs);
+$('panelClose').addEventListener('click', () => els.panel.close());
+els.panel.addEventListener('click', (e) => {
+    if (e.target === els.panel) els.panel.close(); // click on the backdrop
+});
 $('printBtn').addEventListener('click', () => window.print());
 $('clearProgressBtn').addEventListener('click', () => {
     if (!state) return;
